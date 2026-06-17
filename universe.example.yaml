@@ -1,0 +1,158 @@
+# universe.example.yaml — schema template for pocket-quant
+# ---------------------------------------------------------------------------
+# Copy this to `universe.yaml` and fill in your own accounts, holdings, and
+# cash-reserve figures. `universe.yaml` is git-ignored and never committed.
+# All values below are FICTIONAL placeholders for schema illustration only.
+# ---------------------------------------------------------------------------
+
+accounts:
+  example_roth:
+    label: Roth IRA (Example Broker)
+    broker: ExampleBroker
+    schwab_account_type: IRA
+    capital: 7000
+    strategy: "high-growth ETFs — max tax-free compounding, hold 10+ years"
+    risk_tolerance: aggressive
+    note: "Fund this first — annual contribution limit applies."
+    tickers:
+    - SPY
+    - QQQ
+    - MSFT
+    current_holdings: []
+  example_brokerage:
+    label: Individual Brokerage (Example Broker)
+    broker: ExampleBroker
+    schwab_account_type: BROKERAGE
+    capital: 10000
+    strategy: "active signals — individual stocks and ETFs, shorter holds ok"
+    risk_tolerance: aggressive
+    current_holdings:
+    - AAPL
+    - MSFT
+    tickers:
+    - AAPL
+    - MSFT
+    - SPY
+
+# Position caps — percentages of TOTAL portfolio value.
+position_caps:
+  normal_single_stock: 0.08
+  approved_conviction: 0.10
+  speculative_conviction: 0.05
+  moonshot: 0.03
+  sector_max: 0.30
+  factor_max: 0.30
+
+# Conviction holds — each needs cost basis + invalidation. Fictional examples.
+conviction_holds:
+  AAPL:
+    tier: approved
+    cost_basis: 100.00
+    bought_in: example_brokerage
+    thesis: "Example conviction thesis — replace with your own."
+    invalidation: "Price < $80 sustained 6mo OR thesis-breaking event"
+    review_date: 2030-01-01
+    added: 2030-01-01
+
+# Cash-reserve tiering — only crash_dry_powder is touchable on triggers.
+hysa_tiering:
+  emergency_reserve: 50000           # NEVER touch
+  home_reserve: 25000                # NEVER touch for market deploys
+  # crash_dry_powder = total reserve - emergency - home — computed at runtime
+
+# Crash regime trigger thresholds. Read by trigger_alerts.py.
+crash_thresholds:
+  spy_drawdown_tier1: -0.10
+  spy_drawdown_tier2: -0.20
+  spy_drawdown_tier3: -0.30
+  vix_high: 22
+  vix_reset_below: 20
+  hy_spread_high: 5.0
+  hy_spread_reset: 4.5
+  wti_thesis_active: 100
+  wti_max_defensive: 125
+  wti_thesis_reset: 95
+  crash_score_elevated: 50
+  crash_score_high: 70
+
+# Leveraged ETF sleeve — operator-in-loop (no auto-execution).
+# Set enabled: false to disable the leveraged sleeve entirely.
+leveraged_etf:
+  enabled: false
+  sleeve_pct: 0.55
+  ticker: "TQQQ"
+  vix_max: 18.0
+  decay_bps_per_day: 3.0
+
+# Broker account-hash map. Placeholder 64-char strings — replace with the
+# encrypted hashValue from your broker's /accounts/accountNumbers endpoint.
+schwab_account_map:
+  example_roth: 0000000000000000000000000000000000000000000000000000000000000000
+  example_brokerage: 1111111111111111111111111111111111111111111111111111111111111111
+
+# Cash reserve / DCA deployment pool. Do NOT trade emergency tiers from here.
+dry_powder:
+  label: HYSA Savings (Example)
+  note: Do NOT trade from here. DCA deployment pool only.
+  ufb_savings: 50000
+  sofi_savings: 25000
+  dca_monthly_target: 1000
+
+market_indicators:
+  tickers:
+  - ^VIX
+  - ^TNX
+  - ^IRX
+  - GLD
+  - UUP
+  - XLK
+  - XLF
+  - XLE
+  - ^GSPC
+
+# Institutions tracked via SEC EDGAR 13F filings (public CIK numbers).
+institutional_monitors:
+- name: Berkshire Hathaway (Buffett)
+  cik: 0001067983
+- name: Scion Asset Management (Burry)
+  cik: 0001649339
+- name: Renaissance Technologies
+  cik: 0001037389
+- name: Bridgewater Associates (Dalio)
+  cik: 0001350694
+
+# Per-position cost basis for P&L + tax-loss harvest. Fictional examples.
+cost_basis:
+  AAPL:
+    shares: 10.0
+    avg_cost: 100.00
+    total_cost: 1000.00
+    account: example_brokerage
+    last_synced: '2030-01-01'
+  MSFT:
+    shares: 5.0
+    avg_cost: 300.00
+    total_cost: 1500.00
+    account: example_brokerage
+    last_synced: '2030-01-01'
+
+alert_thresholds:
+  signal_min_confidence: MEDIUM
+  vix_caution: 20
+  vix_danger: 30
+  yield_curve_caution: 0.1
+  yield_curve_inversion: 0.0
+  tech_lagging_threshold: -0.03
+  institutional_reduction_alert: 10
+
+# ML universe expansion — diverse tickers to increase pooled-model training data.
+# NOT tied to any account.
+watchlist:
+  - SPY
+  - QQQ
+  - AAPL
+  - MSFT
+  - GOOGL
+  - NVDA
+  - VTI
+  - BND

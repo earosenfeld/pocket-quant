@@ -1,0 +1,21 @@
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+
+[server]
+headless = true
+
+# Dark base — matches dashboard_theme.py's color tokens. Without this,
+# Streamlit falls back to light defaults wherever dashboard_theme doesn't
+# explicitly override (segmented_control, expander summaries, plotly chart
+# backgrounds via theme="streamlit", etc.), producing a mixed white-page +
+# dark-card look that reads as broken on social media demos.
+[theme]
+base = "dark"
+primaryColor = "#0891b2"
+backgroundColor = "#0a0f1c"
+secondaryBackgroundColor = "#0f172a"
+textColor = "#e6edf3"
+font = "sans serif"

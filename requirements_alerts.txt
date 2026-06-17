@@ -1,0 +1,7 @@
+# Additional dependencies for the alert system
+# Install with: pip install -r requirements_alerts.txt
+
+python-dotenv>=1.0.0
+apscheduler>=3.10.0
+pyyaml>=6.0
+requests>=2.31.0

@@ -1,0 +1,44 @@
+# ML Stock Trading Engine — Configuration
+# Usage: python main.py --config config.yaml
+
+# Data
+ticker: AAPL
+start: "2020-01-01"
+end: "2024-01-01"
+
+# Clustering
+clusters: 5
+
+# Model
+ensemble: true
+models: [rf, xgb, dense, lstm]
+epochs: 100
+test-fraction: 0.2
+
+# ML target horizon in trading days (exp43: 20d promoted, 2/3 windows W3+W6 pass >52% BUY@0.55).
+# Controls FORWARD_HORIZON_DAYS in data_pipeline.py for per-ticker model training.
+ML_TARGET_HORIZON: 20
+
+# Feature enrichment (exp40) — opt-in signal-layer ML features
+# When true, build_feature_matrix appends 13F / Form 4 / earnings / sector
+# momentum columns. Default false: proven NO-LIFT in exp40 (see output/exp40_findings.md).
+enable_signal_features: false
+
+# Backtest
+capital: 100000
+threshold: 0.55
+commission: 0.001
+stop-loss: 0.05
+take-profit: 0.10
+trailing-stop: 0.03
+
+# Analysis
+monte-carlo: true
+mc-sims: 1000
+
+# Output
+save-plots: true
+output-dir: outputs
+save-results: true
+verbose: 1
+seed: 42

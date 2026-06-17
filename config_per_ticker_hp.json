@@ -1,0 +1,53 @@
+{
+  "MSFT": {
+    "n_estimators": 384,
+    "max_depth": 3,
+    "learning_rate": 0.17957535965297688,
+    "subsample": 0.8354948197664844,
+    "min_samples_split": 5,
+    "min_samples_leaf": 1,
+    "inst_score_threshold": 0.05
+  },
+  "AMZN": {
+    "n_estimators": 131,
+    "max_depth": 2,
+    "learning_rate": 0.012830779317684194,
+    "subsample": 0.5495625055915889,
+    "min_samples_split": 14,
+    "min_samples_leaf": 9,
+    "inst_score_threshold": 0.06
+  },
+  "T": {
+    "lookback_years": 25
+  },
+  "JPM": {
+    "lookback_years": 12
+  },
+  "PG": {
+    "lookback_years": 12
+  },
+  "INTC": {
+    "lookback_years": 12
+  },
+  "WMT": {
+    "lookback_years": 30
+  },
+  "BA": {
+    "lookback_years": 30
+  },
+  "CAT": {
+    "lookback_years": 30
+  },
+  "CSCO": {
+    "lookback_years": 30
+  },
+  "JNJ": {
+    "inst_score_threshold": 0.01
+  },
+  "MMM": {
+    "inst_score_threshold": 0.05
+  },
+  "SHOP": {
+    "inst_score_threshold": 0.01
+  }
+}

@@ -1,0 +1,44 @@
+# Personal data & secrets — NEVER commit
+universe.yaml
+.env
+.schwab_tokens.json
+output/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+.eggs/
+*.so
+
+# Virtualenvs
+.venv/
+venv/
+ENV/
+env/
+
+# Caches / data artifacts
+.ipynb_checkpoints/
+*.pkl
+*.h5
+*.keras
+*.parquet
+*.log
+.cache/
+.coverage
+
+# Editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Agent / coordination tooling (not part of public release)
+.claude/
