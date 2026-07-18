@@ -18,6 +18,8 @@ Sources: Bridgewater All-Weather framework, 2008 GFC playbook,
 
 from dataclasses import dataclass
 
+from notifier import _cash_buffer_band as _sleeve_band_at_vix
+
 
 @dataclass
 class CrashScenario:
@@ -255,4 +257,201 @@ def get_current_scenario_likelihood(payload: dict) -> dict:
         RECESSION.name:          min(recession_score, 100),
         GEOPOLITICAL_WAR.name:   min(geopolitical_score, 100),
         COMPOUND_CRISIS.name:    min(compound_score, 100),
+    }
+
+
+# ===========================================================================
+# Pre-committed execution ladder — turns the operator-in-loop VIX cash-sleeve
+# band + SPY-drawdown dry-powder tiers into a concrete, dated instruction set
+# so Eric doesn't have to improvise dollar amounts under stress. Every number
+# here traces to an existing config value or existing production constant —
+# no new thresholds are introduced. See CLAUDE.md "V4 cash-buffer band-change
+# alert" and universe.yaml crash_thresholds/dry_powder/hysa_tiering.
+# ===========================================================================
+
+# Representative VIX probes — one strictly inside each of the 5 graduated
+# bands defined by notifier._cash_buffer_band (mirrors production
+# strategy_backtest._compute_cash_buffer_weights(mode="graduated"), the V4
+# promotion). Only used to enumerate all 5 bands for the ladder table; the
+# band boundaries themselves live in notifier.py and are not duplicated here.
+_SLEEVE_BAND_PROBES = [10.0, 16.0, 20.0, 26.0, 35.0]
+
+# hysa_tier_monitor.py's Tier-1 rollover-IRA-cash figure (STRATEGY.md Section
+# 11). It's a fixed operational amount, not a universe.yaml key — mirrored
+# here (not invented) so the ladder table can show it alongside Tier 2/3.
+TIER1_ROLLOVER_CASH_AMOUNT = 20_000
+
+
+def cash_sleeve_ladder(vix: float | None) -> dict:
+    """
+    Enumerate the full graduated VIX cash-sleeve ladder and flag the current
+    band. Pure function, no I/O. Mirrors notifier._cash_buffer_band exactly
+    (same source of truth) — does not redefine the VIX thresholds.
+    """
+    rows = []
+    seen = set()
+    for probe in _SLEEVE_BAND_PROBES:
+        label, pct = _sleeve_band_at_vix(probe)
+        if label in seen:
+            continue
+        seen.add(label)
+        rows.append({"band": label, "sleeve_pct": pct})
+
+    current_label, current_pct = (None, None)
+    if vix is not None:
+        current_label, current_pct = _sleeve_band_at_vix(vix)
+
+    for r in rows:
+        r["is_current"] = (vix is not None and r["band"] == current_label)
+
+    return {
+        "rows": rows,
+        "current_band": current_label,
+        "current_sleeve_pct": current_pct,
+    }
+
+
+def dry_powder_ladder(config: dict | None) -> dict:
+    """
+    Enumerate the SPY-drawdown-triggered dry-powder deployment tranches
+    (Tier 0-3, STRATEGY.md Section 8/11). Pure function over an already-loaded
+    universe.yaml dict. Every dollar figure traces to a config key; a missing
+    key renders 'not pre-committed' instead of inventing a number.
+    """
+    config = config or {}
+    ct = config.get("crash_thresholds", {}) or {}
+    dp = config.get("dry_powder", {}) or {}
+    ht = config.get("hysa_tiering", {}) or {}
+
+    tier1_dd = ct.get("spy_drawdown_tier1")
+    tier2_dd = ct.get("spy_drawdown_tier2")
+    tier3_dd = ct.get("spy_drawdown_tier3")
+
+    has_hysa_cfg = (
+        "ufb_savings" in dp and "sofi_savings" in dp
+        and "emergency_reserve" in ht and "home_reserve" in ht
+    )
+    crash_dry_powder = None
+    if has_hysa_cfg:
+        total_hysa = dp.get("ufb_savings", 0) + dp.get("sofi_savings", 0)
+        crash_dry_powder = max(
+            0, total_hysa - ht.get("emergency_reserve", 0) - ht.get("home_reserve", 0)
+        )
+
+    NOT_PRECOMMITTED = "not pre-committed — set in universe.yaml"
+
+    def _trigger(dd: float | None) -> str:
+        return f"SPY <= {dd:.0%} from 60d peak" if dd is not None else NOT_PRECOMMITTED
+
+    rows = [
+        {"tier": 0, "trigger": "SPY inside all thresholds", "amount": "DO NOTHING — hold dry powder"},
+        {
+            "tier": 1,
+            "trigger": _trigger(tier1_dd),
+            "amount": (
+                f"${TIER1_ROLLOVER_CASH_AMOUNT:,.0f} (Rollover IRA cash, fixed — STRATEGY.md §11)"
+                if tier1_dd is not None else NOT_PRECOMMITTED
+            ),
+        },
+        {
+            "tier": 2,
+            "trigger": _trigger(tier2_dd),
+            "amount": (
+                f"${crash_dry_powder:,.0f} (HYSA crash dry powder)"
+                if tier2_dd is not None and crash_dry_powder is not None else NOT_PRECOMMITTED
+            ),
+        },
+        {
+            "tier": 3,
+            "trigger": (
+                _trigger(tier3_dd) + " + macro gates (jobless/HY-spread/personal-cash, see hysa_tier_monitor.py)"
+                if tier3_dd is not None else NOT_PRECOMMITTED
+            ),
+            "amount": (
+                f"${crash_dry_powder:,.0f} (HYSA crash dry powder, aggressive deploy)"
+                if tier3_dd is not None and crash_dry_powder is not None else NOT_PRECOMMITTED
+            ),
+        },
+    ]
+
+    return {
+        "rows": rows,
+        "crash_dry_powder_total": crash_dry_powder,
+        "tier1_amount": TIER1_ROLLOVER_CASH_AMOUNT if tier1_dd is not None else None,
+    }
+
+
+def build_execution_ladder(
+    payload: dict | None, config: dict | None, portfolio_value: float | None = None,
+) -> dict:
+    """
+    Pre-committed crash-playbook execution instructions: the graduated VIX
+    cash-sleeve ladder + the SPY-drawdown dry-powder ladder, plus one RIGHT
+    NOW instruction for each. Pure function — payload/config are dicts the
+    caller already loaded; no file or network I/O happens here. Every
+    dollar/percent number traces to an existing universe.yaml key or existing
+    production constant (notifier._cash_buffer_band, hysa_tier_monitor's
+    Tier-1 figure) — nothing here introduces a new threshold.
+
+    portfolio_value (optional): total dollars across accounts, used only to
+    convert cash-sleeve % targets into dollar amounts. When omitted, dollar
+    targets render as 'n/a' rather than a computed guess.
+    """
+    payload = payload or {}
+    mh = payload.get("market_health", {}) or {}
+    vix = mh.get("vix")
+    crash_score = mh.get("crash_risk_score")
+
+    hysa_status = payload.get("hysa_status") or {}
+    spy_dd = hysa_status.get("spy_drawdown_pct")
+    dp_tier = hysa_status.get("tier")
+
+    sleeve = cash_sleeve_ladder(vix)
+    powder = dry_powder_ladder(config)
+
+    for r in sleeve["rows"]:
+        r["dollar_target"] = (
+            f"${portfolio_value * r['sleeve_pct'] / 100:,.0f}"
+            if portfolio_value is not None else "n/a — connect live account balance"
+        )
+
+    if vix is None:
+        sleeve_action = "n/a — VIX unavailable in latest payload"
+    else:
+        sleeve_action = (
+            f"NO ACTION — VIX {vix:.1f} inside band {sleeve['current_band']}. "
+            f"Confirm cash sleeve is {sleeve['current_sleeve_pct']}% of the equity+cash "
+            f"sleeve; only move money if it has drifted from that target."
+        )
+
+    if "recommend" in hysa_status:
+        powder_action = hysa_status.get("reason", "n/a")
+        if hysa_status.get("recommend") == "HOLD_DRY":
+            powder_action = f"NO ACTION — {powder_action}"
+    else:
+        powder_action = "n/a — hysa_status missing from payload (pipeline did not run hysa_tier_monitor)"
+
+    return {
+        "current": {
+            "vix": vix,
+            "crash_score": crash_score,
+            "spy_drawdown_pct": spy_dd,
+            "cash_band": sleeve["current_band"],
+            "cash_sleeve_target_pct": sleeve["current_sleeve_pct"],
+            "dry_powder_tier": dp_tier,
+        },
+        "right_now": {
+            "cash_sleeve_action": sleeve_action,
+            "dry_powder_action": powder_action,
+        },
+        "cash_sleeve_ladder": sleeve["rows"],
+        "dry_powder_ladder": powder["rows"],
+        "provenance": (
+            "Cash-sleeve bands: notifier._cash_buffer_band (mirrors strategy_backtest "
+            "graduated mode, CLAUDE.md V4 promotion) — VIX thresholds not duplicated here. "
+            "Dry-powder tiers: universe.yaml crash_thresholds.spy_drawdown_tier{1,2,3} + "
+            "dry_powder.{ufb_savings,sofi_savings} + hysa_tiering.{emergency_reserve,home_reserve}. "
+            "Tier-1 $20k figure mirrors hysa_tier_monitor.py's fixed rollover-IRA-cash amount "
+            "(STRATEGY.md Section 11, not a universe.yaml key)."
+        ),
     }

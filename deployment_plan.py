@@ -160,17 +160,15 @@ def kelly_size_per_candidate(
     """
     Dollar allocation for one candidate using fractional Kelly.
 
-    p_win is drawn from:
-      1. candidate["ml_conf"] (ML confidence, 0-100 scale), converted to [0,1]
-      2. inst_score-derived probability when ML confidence is absent
+    p_win is derived from inst_score (the 13F institutional signal) — the
+    validated BUY driver since ML was retired from BUY/SELL gates (exp70,
+    2026-05-20). ML confidence (`confidence_pct`) no longer feeds
+    win-probability estimation: the retired `ml_conf` candidate field (which
+    silently overrode this inst_score fallback on every call) was removed.
     avg_win / avg_loss come from portfolio-wide 5d empirical returns (raw_signals).
     """
-    ml_conf = candidate.get("ml_conf") or candidate.get("confidence_pct")
-    if ml_conf is not None and ml_conf > 0:
-        p_win = float(ml_conf) / 100.0
-    else:
-        inst_score = float(candidate.get("inst_score", 0.0))
-        p_win = 0.50 + min(inst_score * 2.0, 0.15)
+    inst_score = float(candidate.get("inst_score", 0.0))
+    p_win = 0.50 + min(inst_score * 2.0, 0.15)
 
     stats = live_performance_stats or {}
     avg_win, avg_loss = _compute_portfolio_win_loss_stats(stats)
@@ -370,8 +368,13 @@ def generate_deployment_plan(
         sent_score = sent.get("score", 0.0)
         if sent_score < 0:
             continue
-        if crash_score >= 70 and sig.get("confidence_pct", 0) < 70:
-            continue
+        # NOTE (2026-07-07): a former `crash_score >= 70 and confidence_pct < 70`
+        # gate was removed here. It suppressed candidates on retired ML
+        # confidence, which no longer correlates with the inst_score BUY
+        # driver post-exp70. Crash-risk protection is already applied via
+        # `_crash_intensity_multiplier` (cuts total_to_deploy to 40% at
+        # crash>=70) and the `sent_score < 0` institutional filter above —
+        # mirrors the runner.py gate removal in f6ca84d3.
         factor = _factor_for_ticker(ticker)
         if factor in over_concentrated_factors and not sent_score > 0.10:
             continue   # skip unless big-fish strongly buying
@@ -382,9 +385,10 @@ def generate_deployment_plan(
             "factor": factor,
             "is_held": ticker in held,
             "inst_score": sent_score,
-            "ml_conf": sig.get("confidence_pct", 50),
             "price": sig.get("current_price", 0),
-            "rank_score": (sig.get("confidence_pct", 50) - 50) + sent_score * 30,
+            # Ranked by inst_score alone — confidence_pct is retired-ML
+            # output and no longer correlates with the BUY driver (exp70).
+            "rank_score": sent_score * 100,
         })
 
     # PREFER multi-factor scored candidates over RSI-only discovery.
@@ -558,7 +562,7 @@ def generate_deployment_plan(
         elif c.get("source") == "discovery":
             reason_parts.append(f"discovery (RSI {c.get('rsi', 0):.0f})")
         else:
-            reason_parts.append(f"watchlist ({c.get('ml_conf', 0):.0f}% ML conf)")
+            reason_parts.append(f"watchlist (inst_score {c.get('inst_score', 0):.3f})")
         if c["inst_score"] > 0.05:
             reason_parts.append("institutions buying")
         reason_parts.append(f"vol {ticker_vol*100:.1f}%/d")

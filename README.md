@@ -140,6 +140,48 @@ The lessons are now engine defaults: every overlay signal is lagged
 (`overlay_signal_lag_days=1`), every weight change is charged transaction costs, and data
 fetch failures can hard-fail instead of silently disabling gates (`strict_data`).
 
+### 2026-07 engineering: PIT correction, divergence sweep, promotion protocol
+
+**Point-in-time filing-date fix (2026-07-08).** A residual look-ahead survived the
+2026-06-11 audit: `inst_score_lookup.py` fell back to a filing's *report date + 45
+days* whenever the true SEC filing date was unavailable, silently assuming visibility
+earlier than reality. It now uses the real EDGAR `filingDate` and only falls back to
+the +45d estimate when that field is genuinely missing. Real code, a real bug, found
+and fixed — the kind of thing a backtest-only audit doesn't catch.
+
+**Divergence sweep (2026-07-07).** A live-vs-backtest parity pass found and fixed 15
+issues where the live signal path had quietly drifted from `strategy_backtest.py`:
+stale-13F-cache detection by filing content date (not file mtime), removal of a
+zombie confidence gate and a tautological risk/reward gate from the live actionability
+check, a switch to flat position sizing (a Kelly-sizing leftover from the retired ML
+probability was still influencing size), and a full purge of retired-ML remnants from
+the deployment plan, notifications, and dashboard ranking. Rule going forward: any new
+live gate or sizing change must be audited against the backtest engine before shipping.
+
+**Today's Actions panel** (`trade_actions.py`) — a consolidated trade-execution
+worklist that turns the day's signals into concrete action tickets (BUY / SELL /
+drawdown-triage / dry-powder-deployment rows), each with a checkbox, dollar/share
+sizing, and — where connected — a one-click order-preview path into the Schwab
+integration. Replaces what used to be scattered across several dashboard sections.
+
+**Mandatory promotion protocol.** No strategy lever changes a production default
+unless it clears five gates, enforced in code by `experiment_protocol.py`
+(`run_protocol_eval` / `evaluate_candidate`): (1) honest lagged measurement with full
+turnover costs, (2) walk-forward validation across ≥3 non-overlapping historical
+segments, (3) a deflated Sharpe ratio using the *cumulative* trial count for that
+lever family (not per-run), (4) survival on a pseudo-out-of-sample asset swap, and (5)
+≥1 month of live paper-tracking before a default can move. This exists because the
+V6→V16 collapse above was caused by a single missing `.shift`, and the protocol
+makes that class of mistake structurally harder to repeat.
+
+**inst_score mechanism study.** A follow-up investigation into *why* the 13F signal
+works, run under the same honest-measurement conventions: the edge does **not** decay
+with filing age (contrary to the naive assumption behind the 90-day decay window),
+and INCREASED-position events (an existing holder adding to a position) carry a
+stronger and more durable edge than NEW-position events. Neither finding changed a
+default — see **[docs/inst_score_mechanism_study.md](docs/inst_score_mechanism_study.md)**
+for the full writeup.
+
 ---
 
 ## Setup

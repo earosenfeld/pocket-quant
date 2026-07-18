@@ -15,6 +15,14 @@ Codebase: github.com/earosenfeld/pocket-quant
 > overlay (promoted 2026-05-27). The multi-factor composite below still ranks candidates but is not
 > a hard BUY gate.
 
+> **2026-07 update:** (1) `inst_score_lookup.py` now uses the true SEC `filingDate` for
+> visibility timing instead of assuming `reportDate + 45 days` — a residual look-ahead
+> the 2026-06-11 audit missed. (2) A live-vs-backtest divergence sweep (2026-07-07) found
+> and fixed 15 places where the live BUY/SELL path had drifted from `strategy_backtest.py`
+> (stale-13F-cache detection, removal of a zombie confidence gate and a tautological
+> risk/reward gate from §5/§6 below, flat position sizing, retired-ML leftovers purged
+> from ranking/sizing). See `README.md` and `docs/inst_score_mechanism_study.md` for detail.
+
 ---
 
 ## 1. PHILOSOPHY

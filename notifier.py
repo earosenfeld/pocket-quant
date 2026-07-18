@@ -7,7 +7,7 @@ Compares to yesterday's payload to compute deltas.
 
 Setup: enable 2-Step Verification, generate Gmail App Password, add to .env:
   GMAIL_APP_PASSWORD=xxxx xxxx xxxx xxxx
-  ALERT_TO_PHONE=+15555550100
+  ALERT_TO_PHONE=+18055550100
   SMS_CARRIER=googlefi   (or att / verizon / tmobile / ...)
 """
 
@@ -15,13 +15,16 @@ import json
 import logging
 import os
 import smtplib
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
 
 import yaml
 from dotenv import load_dotenv
+
+import alert_history as _alert_history
+from evidence_display import evidence_line_short
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -39,9 +42,9 @@ CARRIER_GATEWAYS = {
     "uscellular": "{number}@email.uscc.net",
 }
 
-GMAIL_ADDRESS = os.getenv("GMAIL_ADDRESS", "you@example.com")
+GMAIL_ADDRESS = os.getenv("GMAIL_ADDRESS", "user@example.com")
 GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
-ALERT_TO_EMAIL = os.getenv("ALERT_TO_EMAIL", "you@example.com")
+ALERT_TO_EMAIL = os.getenv("ALERT_TO_EMAIL", "user@example.com")
 ALERT_TO_PHONE = os.getenv("ALERT_TO_PHONE", "")
 SMS_CARRIER = os.getenv("SMS_CARRIER", "").lower()
 
@@ -109,12 +112,27 @@ def _compute_changes(payload, prev: dict | None) -> list[str]:
 
     # Drawdown alerts on held positions — always surface MAJOR/MODERATE
     drawdowns = _load_drawdown_alerts()
+    # Cross-reference trailing stops for actionable stop-loss context
+    _ts_raw = []
+    try:
+        _ts_raw = json.load(open(OUTPUT_DIR / "trailing_stops.json"))
+    except Exception:
+        pass
+    _stop_map = {t.get("ticker"): t for t in _ts_raw if t.get("ticker")}
     major = [a for a in drawdowns if a.get("severity") == "MAJOR"]
     moderate = [a for a in drawdowns if a.get("severity") == "MODERATE"]
     for a in major:
-        changes.append(f"🚨 {a['ticker']} MAJOR drawdown: {a['summary']}")
+        price = a.get("current_price", 0)
+        ts = _stop_map.get(a["ticker"], {})
+        stop_price = ts.get("suggested_stop") or ts.get("stop_price")
+        price_str = f" @ ${price:.2f}" if price else ""
+        stop_str = f", stop ${stop_price:.2f}" if stop_price else ""
+        changes.append(
+            f"MAJOR drawdown: {a['ticker']} — {a['summary']}{price_str}{stop_str}"
+            " — consider trimming or placing a limit sell"
+        )
     for a in moderate[:3]:    # cap moderate at 3 to avoid spam
-        changes.append(f"⚠️ {a['ticker']} drawdown: {a['summary']}")
+        changes.append(f"{a['ticker']} drawdown: {a['summary']}")
 
     if not prev:
         return changes
@@ -227,13 +245,30 @@ def _load_live_positions() -> dict:
         return {}
 
 
-def _action_for_triage(ticker: str, live: dict) -> dict:
-    """Build concrete sell action: qty, $, account, urgency, override flags."""
+def _action_for_triage(ticker: str, live: dict, sig=None) -> dict:
+    """Build concrete sell action: qty, $, account, urgency, override flags.
+
+    Quantities come from live Schwab positions when available; if Schwab is
+    unavailable (qty==0) we fall back to the runner's computed share count /
+    dollar value on the signal so the SELL still renders a concrete size.
+    """
     pos = live.get(ticker, {})
     qty = pos.get("qty", 0)
     mv = pos.get("market_value", 0)
     acct = pos.get("account_label", "?")
     total = live.get("__portfolio_total__", 0) or 1
+
+    # Fallback to payload-computed sizing when live positions are unavailable.
+    # CAVEAT: for SELLs the runner's shares field is a position-SIZING output
+    # (flat 8% of account), NOT the actual held quantity — so a fallback SELL
+    # size is approximate and the rendered action must say so.
+    qty_is_estimate = False
+    if (not qty) and sig is not None:
+        qty = getattr(sig, "shares", 0) or 0
+        price = getattr(sig, "current_price", 0) or 0
+        if not mv:
+            mv = (getattr(sig, "dollar_amount", 0) or 0) or (qty * price)
+        qty_is_estimate = bool(qty)
 
     if ticker in CONVICTION_HOLDS:
         ch = CONVICTION_HOLDS[ticker]
@@ -256,8 +291,26 @@ def _action_for_triage(ticker: str, live: dict) -> dict:
             "override": ch["reason"], "urgency": "NONE",
         }
     if qty == 0:
+        # A SELL signal whose size we couldn't resolve (not held in Schwab and
+        # no payload sizing) should still surface as an actionable EXIT — never
+        # silently vanish. Only a non-SELL with no position is a true no-op.
+        if sig is not None and getattr(sig, "signal", "") == "SELL":
+            return {
+                "verb": "SELL",
+                "summary": f"exit position — confirm share count in {acct}",
+                "qty": 0, "dollars": mv, "account": acct, "override": "",
+                "urgency": "TODAY",
+            }
         return {"verb": "—", "summary": "Not currently held — no action",
                 "qty": 0, "dollars": 0, "account": acct, "override": "", "urgency": "NONE"}
+    if qty_is_estimate:
+        return {
+            "verb": "SELL",
+            "summary": (f"Sell position (~${mv:,.0f} est) in {acct} — "
+                        "confirm exact share count (live positions unavailable)"),
+            "qty": qty, "dollars": mv, "account": acct, "override": "",
+            "urgency": "TODAY",
+        }
     return {
         "verb": "SELL",
         "summary": f"Sell all {qty:.0f} sh (~${mv:,.0f}) in {acct}",
@@ -267,10 +320,21 @@ def _action_for_triage(ticker: str, live: dict) -> dict:
 
 
 def _action_for_dca(ticker: str, sig, live: dict, target_dollars: float = 500) -> dict:
-    """Build buy action: suggested qty, account, $ amount."""
+    """Build buy action: suggested qty, account, $ amount.
+
+    Prefers the runner's already-computed Kelly sizing (sig.shares /
+    sig.dollar_amount) so the email matches the actual recommended position.
+    Falls back to a flat target_dollars only if the runner didn't size it.
+    """
     price = sig.current_price or 1
-    suggested_qty = max(1, int(target_dollars / price))
-    suggested_dollars = suggested_qty * price
+    sized_shares = getattr(sig, "shares", 0) or 0
+    sized_dollars = getattr(sig, "dollar_amount", 0) or 0
+    if sized_shares > 0:
+        suggested_qty = int(sized_shares)
+        suggested_dollars = sized_dollars or suggested_qty * price
+    else:
+        suggested_qty = max(1, int(target_dollars / price))
+        suggested_dollars = suggested_qty * price
     held = live.get(ticker, {})
     if held.get("qty", 0) > 0:
         acct = held.get("account_label", "Rollover IRA")
@@ -302,7 +366,9 @@ def _split_signals(payload, current_holdings: set[str], inst_sentiment: dict) ->
         ticker = s.ticker
         sig_type = s.signal
         sent = inst_sentiment.get(ticker, {})
-        sent_score = sent.get("score", 0.0)
+        # Fall back to the signal's own inst_score (same underlying value,
+        # serialized by runner.py) when the sentiment dict lacks the ticker.
+        sent_score = sent.get("score", getattr(s, "inst_score", 0.0) or 0.0)
         is_held = ticker in current_holdings
 
         if is_held and (sig_type == "SELL" or sent_score <= -0.10):
@@ -311,19 +377,29 @@ def _split_signals(payload, current_holdings: set[str], inst_sentiment: dict) ->
                 reasons.append("ML model exit (47.7% historical accuracy — confirm)")
             if sent_score <= -0.10:
                 reasons.append(f"institutions exiting ({', '.join(sent.get('selling', [])[:2])})")
-            action = _action_for_triage(ticker, live)
+            action = _action_for_triage(ticker, live, sig=s)
             triage.append({"sig": s, "reasons": reasons, "sent": sent_score, "action": action})
             continue
 
         if sig_type == "BUY" and crash_score < 70 and sent_score >= 0:
-            blended_conv = s.confidence_pct + sent_score * 8
+            # NOTE (2026-07-07): used to blend in `confidence_pct` (retired ML
+            # output, no longer correlated with the inst_score BUY driver since
+            # exp70). Tiering is now driven by inst_score alone, scaled onto
+            # the ~50-100 range the old thresholds were tuned for. Mirrors the
+            # same fix in today_recommendation._build_buckets_internal — this
+            # function's docstring elsewhere states the two must match.
+            blended_conv = 50 + sent_score * 300
             action = _action_for_dca(ticker, s, live)
             entry = {"sig": s, "sent": sent_score,
                      "buyers": sent.get("buying", [])[:2],
                      "is_held": is_held, "action": action}
             if blended_conv >= 65 and sent_score > 0:
                 dca_high.append(entry)
-            elif blended_conv >= 55:
+            else:
+                # A BUY here already passed the production gate (inst_score >
+                # threshold, possibly the relaxed trend-override 0.005) —
+                # presentation tiering must never silently drop it. Mirrors
+                # today_recommendation._build_buckets_internal.
                 dca_med.append(entry)
 
     # Sort triage: TODAY-urgency sells first, then trims, then holds
@@ -406,13 +482,18 @@ def format_digest_v2(signal_payload) -> str:
     for t in triggered[:5]:
         dist = t.get("distance_to_stop_pct", 0)
         stop = t.get("suggested_stop", 0)
+        tag = " -- CONVICTION HOLD, do not sell (re-validate thesis)" if t["ticker"] in CONVICTION_HOLDS else ""
         lines.append(
             f"  TRIGGERED: {t['ticker']} @ ${t.get('current_price', 0):.2f}"
-            f" -- stop ${stop:.2f} ({dist:+.1f}%)"
+            f" -- stop ${stop:.2f} ({dist:+.1f}%){tag}"
         )
         action_count += 1
 
-    # Top 3 BUY candidates ranked by confidence + inst_score (deduplicated by ticker)
+    # Top 3 BUY candidates ranked by inst_score (deduplicated by ticker).
+    # NOTE (2026-07-07): used to blend in confidence_pct (retired ML output,
+    # no longer correlated with the inst_score BUY driver since exp70) at a
+    # scale (0-100) that dwarfed inst_score*10 (~0.3-1.5) and dominated the
+    # ranking. Ranked by inst_score alone now.
     _seen: set = set()
     buys = []
     for s in signal_payload.signals:
@@ -420,16 +501,13 @@ def format_digest_v2(signal_payload) -> str:
             buys.append(s)
             _seen.add(s.ticker)
     buys.sort(
-        key=lambda s: s.confidence_pct + inst_sent.get(s.ticker, {}).get("score", 0) * 10,
+        key=lambda s: inst_sent.get(s.ticker, {}).get("score", 0),
         reverse=True,
     )
     for s in buys[:3]:
-        score = inst_sent.get(s.ticker, {}).get("score", 0)
-        reason = _ascii((s.rationale or "")[:48])
-        lines.append(
-            f"  BUY: {s.ticker} (${s.current_price:.2f})"
-            f" -- inst {score:.2f}, {reason}"
-        )
+        buyers = inst_sent.get(s.ticker, {}).get("buying", [])
+        evidence = _ascii(evidence_line_short(buyers, s.evidence_age_days))
+        lines.append(f"  BUY: {s.ticker} (${s.current_price:.2f}) -- {evidence}")
         action_count += 1
 
     # Conviction-hold invalidation risk
@@ -516,6 +594,29 @@ def format_digest_v2(signal_payload) -> str:
             )
         lines.append("")
 
+    # ─── MOMENTUM SLEEVE UPDATE ──────────────────────────────────────────────
+    # Show when the broad-universe momentum sleeve changed vs the prior notifier state.
+    try:
+        prev_state = _load_notifier_state()
+        curr_sleeve_tickers = _load_broad_sleeve_from_shadow()
+        prev_sleeve_tickers = list((prev_state or {}).get("last_momentum_sleeve") or [])
+        if curr_sleeve_tickers and curr_sleeve_tickers != prev_sleeve_tickers:
+            from frozen_candidates import get_momentum_sleeve_changes
+            sd = get_momentum_sleeve_changes(prev_sleeve_tickers, curr_sleeve_tickers)
+            if sd["added"] or sd["dropped"]:
+                lines.append("=== MOMENTUM SLEEVE UPDATE (monthly rebalance) ===")
+                if sd["added"]:
+                    lines.append(f"  BUY:  {', '.join(sd['added'])}")
+                if sd["dropped"]:
+                    lines.append(f"  SELL: {', '.join(sd['dropped'])}")
+                lines.append(f"  HOLD: {len(sd['held'])} unchanged tickers")
+                lines.append(
+                    f"  Target: 25% portfolio in {len(curr_sleeve_tickers)}-name equal-weight sleeve"
+                )
+                lines.append("")
+    except Exception:
+        pass
+
     lines.append("-- pocket-quant | verify in dashboard before trading --")
     return "\n".join(lines)
 
@@ -597,7 +698,7 @@ def _build_email_html(payload, buckets: dict, changes: list[str]) -> str:
             </tr>"""
         triage_html = f"""
         <h2 style="font-size:15px;color:#c0392b;margin:24px 0 8px;border-bottom:2px solid #c0392b;padding-bottom:6px">
-          🔻 Triage — held positions needing action ({len(buckets['triage'])})
+          Triage — held positions needing action ({len(buckets['triage'])})
         </h2>
         <table style="width:100%;border-collapse:collapse;font-size:13px">{rows}</table>"""
 
@@ -626,7 +727,7 @@ def _build_email_html(payload, buckets: dict, changes: list[str]) -> str:
             </tr>"""
         dca_html = f"""
         <h2 style="font-size:15px;color:#1e7e34;margin:24px 0 8px;border-bottom:2px solid #1e7e34;padding-bottom:6px">
-          💰 DCA Candidates — HIGH conviction ({len(buckets['dca_high'])})
+          Buy ideas -- high conviction ({len(buckets['dca_high'])})
         </h2>
         <table style="width:100%;border-collapse:collapse;font-size:13px">{rows}</table>"""
 
@@ -634,7 +735,7 @@ def _build_email_html(payload, buckets: dict, changes: list[str]) -> str:
     if not buckets["triage"] and not buckets["dca_high"] and not changes:
         no_action_block = """
         <div style="background:#f8f9fa;border-radius:6px;padding:20px;text-align:center;color:#666;margin:16px 0">
-          ✓ No actions today. Hold steady.
+          No actions today. Hold steady.
         </div>"""
 
     return f"""<!DOCTYPE html>
@@ -664,7 +765,7 @@ def _build_email_html(payload, buckets: dict, changes: list[str]) -> str:
         <div class="pq-card" style="background:#fff;border-radius:8px;padding:24px;border:1px solid #eee">
           <div class="pq-header" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;border-bottom:1px solid #eee;padding-bottom:12px">
             <div>
-              <h1 class="pq-h1" style="margin:0;font-size:20px;color:#1a1a2e">📊 pocket-quant — {today}</h1>
+              <h1 class="pq-h1" style="margin:0;font-size:20px;color:#1a1a2e">pocket-quant — {today}</h1>
               <div style="font-size:12px;color:#888;margin-top:2px">Market {mh['score']:.0f}/100 · {mh['action']}</div>
             </div>
             <div class="pq-header-right" style="text-align:right">
@@ -687,15 +788,31 @@ def _build_email_html(payload, buckets: dict, changes: list[str]) -> str:
     </body></html>"""
 
 
+def _trade_link_button_html(trade_url: str | None, light: bool) -> str:
+    """One-tap 'Review & execute' button. Opens the dashboard's trade
+    confirmation card pre-filled — it never auto-executes; the dry-run
+    preview + type-to-confirm rails in trade_actions.py still gate every
+    submission. Empty string when there's no link (cash-move / regime rows,
+    or a row we couldn't size concretely)."""
+    if not trade_url:
+        return ""
+    bg = "rgba(255,255,255,0.18)" if light else "#1a1a2e"
+    color = "#fff"
+    return (
+        f"<div style='margin-top:8px'>"
+        f"<a href='{trade_url}' style='display:inline-block;background:{bg};color:{color};"
+        f"text-decoration:none;font-size:12px;font-weight:600;padding:6px 12px;border-radius:5px'>"
+        f"Review &amp; execute &rarr;</a></div>"
+    )
+
+
 def _build_email_html_v3(directive: dict, changes: list[str]) -> str:
     """exp252 directive-driven email. Scannable, prioritized: lead with the #1
     action, list the ranked directive with per-account specifics + one-line
     rationale each, footer = posture + crash risk + cash-buffer band. Renders the
     SAME directive object the dashboard and SMS use (single source of truth)."""
     ctx = directive.get("context", {})
-    cr = ctx.get("crash_score", 50)
     band = ctx.get("crash_band", "?")
-    cr_color = "#e74c3c" if cr >= 70 else "#f39c12" if cr >= 50 else "#2ecc71"
     date = directive.get("date", "")
 
     cat_color = {
@@ -705,15 +822,26 @@ def _build_email_html_v3(directive: dict, changes: list[str]) -> str:
     urg_bg = {"NOW": "#fff1f0", "TODAY": "#fff7ed", "REVIEW": "#f8fafc",
               "INFO": "#f8fafc", "NONE": "#f0fdf4"}
 
-    # Lead banner — the single #1 action, large and unmissable.
+    # "HOLD" (priority<=3) covers triggered-stop conviction holds like POET —
+    # keep those in the primary ranked list so the email matches the SMS.
+    # Only "HOLD_CTX" (soft context holds, priority 7) stays out.
+    actionable = [i for i in directive["items"] if i["priority"] <= 3 and i["category"] != "HOLD_CTX"]
+    context_items = [i for i in directive["items"] if i["priority"] > 3 and i["category"] not in ("HOLD", "HOLD_CTX")]
+
+    # Lead banner — the single primary action, large and unmissable.
     top = directive["items"][0]
     lead_color = cat_color.get(top["category"], "#1a1a2e")
+    lead_why_html = (f"<div style='font-size:13px;line-height:1.5;opacity:0.92;margin-top:8px'>{top['why']}</div>"
+                     if top.get("why") else "")
+    lead_link_html = _trade_link_button_html(top.get("trade_url"), light=True)
     lead_html = f"""
     <div style="background:{lead_color};color:#fff;padding:18px 16px;border-radius:8px;margin-bottom:18px">
       <div style="font-size:11px;text-transform:uppercase;opacity:0.8;letter-spacing:1px;margin-bottom:4px">
-        Do this first
+        Main action
       </div>
       <div style="font-size:17px;font-weight:700;line-height:1.35">{top['headline']}</div>
+      {lead_why_html}
+      {lead_link_html}
     </div>"""
 
     # Changes-since-last-alert block
@@ -729,15 +857,11 @@ def _build_email_html_v3(directive: dict, changes: list[str]) -> str:
     # Ranked directive rows
     rows = ""
     rank = 0
-    for i in directive["items"]:
-        if i["category"] in ("HOLD", "HOLD_CTX") and len(directive["items"]) == 1:
-            # Pure hold day — render a single calm row.
-            rows += f"""
-            <tr><td style="padding:16px;text-align:center;color:#16a34a;background:#f0fdf4;
-              border-radius:6px;font-size:14px;font-weight:600">✓ {i['headline']}</td></tr>"""
-            continue
-        if i["category"] in ("HOLD",):
-            continue
+    if not actionable and top["category"] == "HOLD":
+        rows += f"""
+        <tr><td style="padding:16px;text-align:center;color:#16a34a;background:#f0fdf4;
+          border-radius:6px;font-size:14px;font-weight:600">{top['headline']}</td></tr>"""
+    for i in actionable:
         rank += 1
         col = cat_color.get(i["category"], "#666")
         bg = urg_bg.get(i["urgency"], "#f8fafc")
@@ -751,6 +875,7 @@ def _build_email_html_v3(directive: dict, changes: list[str]) -> str:
                      if meta_str else "")
         why_html = (f"<div style='color:#777;font-size:12px;margin-top:4px;line-height:1.4'>{i['why']}</div>"
                     if i.get("why") else "")
+        link_html = _trade_link_button_html(i.get("trade_url"), light=False)
         rows += f"""
         <tr>
           <td style="padding:12px;border-left:4px solid {col};background:{bg};vertical-align:top;width:40px">
@@ -761,8 +886,26 @@ def _build_email_html_v3(directive: dict, changes: list[str]) -> str:
             <div style="font-size:14px;color:#1a1a1a;font-weight:600;line-height:1.4">{i['headline']}</div>
             {meta_html}
             {why_html}
+            {link_html}
           </td>
         </tr>"""
+
+    context_html = ""
+    if context_items:
+        blocks = []
+        for i in context_items:
+            why_html = f"<div style='color:#666;font-size:12px;margin-top:4px;line-height:1.45'>{i['why']}</div>" if i.get("why") else ""
+            blocks.append(
+                f"<div style='padding:10px 12px;border:1px solid #e5e7eb;border-radius:6px;margin-top:8px;background:#fafafa'>"
+                f"<div style='font-size:13px;font-weight:600;color:#374151'>{i['headline']}</div>"
+                f"{why_html}</div>"
+            )
+        context_html = (
+            "<div style='margin-top:18px'>"
+            "<div style='font-size:12px;text-transform:uppercase;letter-spacing:0.06em;color:#6b7280;margin-bottom:8px'>More context</div>"
+            + "".join(blocks)
+            + "</div>"
+        )
 
     return f"""<!DOCTYPE html>
     <html>
@@ -774,32 +917,23 @@ def _build_email_html_v3(directive: dict, changes: list[str]) -> str:
     <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;margin:0;color:#333;background:#f5f5f5">
       <div style="max-width:680px;margin:0 auto;padding:16px">
         <div style="background:#fff;border-radius:8px;padding:22px;border:1px solid #eee">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;border-bottom:1px solid #eee;padding-bottom:12px">
-            <div>
-              <h1 style="margin:0;font-size:19px;color:#1a1a2e">Today's Directive — {date}</h1>
-              <div style="font-size:12px;color:#888;margin-top:2px">Posture: {directive['posture'].replace('_',' ')}</div>
-            </div>
-            <div style="text-align:right">
-              <div style="font-size:11px;color:#888;text-transform:uppercase">Crash Risk</div>
-              <div style="font-size:24px;font-weight:bold;color:{cr_color}">{cr:.0f}<span style="font-size:13px">/100</span></div>
-              <div style="font-size:11px;color:#888">{band}</div>
-            </div>
+          <div style="margin-bottom:16px;border-bottom:1px solid #eee;padding-bottom:12px">
+            <h1 style="margin:0;font-size:19px;color:#1a1a2e">What To Do Today — {date}</h1>
+            <div style="font-size:12px;color:#666;margin-top:4px">Start with the main action below. Check the account and price before placing any order.</div>
           </div>
 
           {lead_html}
           {changes_html}
 
           <table style="width:100%;border-collapse:separate;border-spacing:0 6px;font-size:13px">{rows}</table>
+          {context_html}
 
           <div style="margin-top:18px;border-top:1px solid #eee;padding-top:12px;font-size:12px;color:#666;line-height:1.6">
-            <strong>Posture:</strong> {directive['posture'].replace('_',' ')} &nbsp;·&nbsp;
-            <strong>Crash:</strong> {band} ({cr:.0f}/100) &nbsp;·&nbsp;
-            <strong>VIX:</strong> {ctx.get('vix',0):.1f} &nbsp;·&nbsp;
-            <strong>Cash sleeve:</strong> {ctx.get('cash_buffer_pct',0)}% ({ctx.get('cash_buffer_band','?')})
+            <strong>Risk level:</strong> {band} &nbsp;·&nbsp;
+            <strong>Cash goal:</strong> {ctx.get('cash_buffer_pct',0)}%
           </div>
           <p style="font-size:11px;color:#aaa;margin-top:12px;line-height:1.5">
-            Stage BUYs as DRY-RUN orders and verify the limit price before submitting — nothing here is auto-placed.
-            ML signals are informational only; institutional 13F flow drives BUYs. Verify in dashboard.
+            This is a draft plan. Check the account and price before placing any order.
           </p>
         </div>
       </div>
@@ -834,7 +968,7 @@ def _build_email_plain(payload, buckets: dict, changes: list[str]) -> str:
         lines.append("")
 
     if buckets["dca_high"]:
-        lines.append(f"DCA HIGH CONVICTION ({len(buckets['dca_high'])})")
+        lines.append(f"BUY IDEAS -- HIGH CONVICTION ({len(buckets['dca_high'])})")
         for d in buckets["dca_high"]:
             s = d["sig"]
             a = d.get("action", {})
@@ -869,7 +1003,7 @@ def _build_sms(payload, buckets: dict, changes: list[str]) -> str:
     """
     Actionable SMS. One line per action with verb, qty, ticker, $amount, account.
     Total length intentionally allows concat-SMS (multi-segment) — most modern
-    carriers (incl. Google Fi) reassemble cleanly.
+    carriers (incl. Google Fi which Eric uses) reassemble cleanly.
 
     Format example:
       PQ 5/6 Crash 45
@@ -891,7 +1025,7 @@ def _build_sms(payload, buckets: dict, changes: list[str]) -> str:
                         or "spread" in c.lower() or "WTI > $125" in c), None)
     if band_change:
         # Compress: drop emoji, trim
-        compact = band_change.replace("🚨", "").replace("⚠️", "").strip()
+        compact = band_change.strip()
         if len(compact) > 60:
             compact = compact[:57] + "..."
         lines.append(f"! {compact}")
@@ -948,7 +1082,14 @@ def _build_sms(payload, buckets: dict, changes: list[str]) -> str:
 
 # ─── Persistent alert state ──────────────────────────────────────────────────
 
-NOTIFIER_STATE_PATH = OUTPUT_DIR / "notifier_state.json"
+NOTIFIER_STATE_PATH = OUTPUT_DIR / "notifier_state.json"  # legacy default; see _notifier_state_path()
+
+
+def _notifier_state_path() -> Path:
+    """Resolve the state path from the *current* OUTPUT_DIR at call time so tests
+    that patch `notifier.OUTPUT_DIR` actually redirect I/O (see strategy_health.py
+    commit d5b9216a for the bug this pattern fixes)."""
+    return OUTPUT_DIR / "notifier_state.json"
 
 
 def _vix_band(vix: float) -> str:
@@ -970,6 +1111,171 @@ def _cash_buffer_band(vix: float) -> tuple[str, int]:
     return "[<14]", 0
 
 
+# Gate-5 paper-tracks (CLAUDE.md "Active paper-tracks") — mirrors
+# signal_dashboard.py's _GATE5_PAPER_TRACKS path/nav_key/baseline_key/decision_date
+# fields; keep the two lists in sync if a track is added/renamed/promoted.
+_PAPER_TRACKS = [
+    {
+        "key": "momentum_blend",
+        "name": "Momentum 25/75 Blend",
+        "path": OUTPUT_DIR / "momentum_blend_paper_track.json",
+        "nav_key": "blend_nav",
+        "baseline_key": "v5_only_nav",
+        "decision_date": "2026-08-01",
+    },
+    {
+        "key": "universe_expansion",
+        "name": "Universe Expansion +7",
+        "path": OUTPUT_DIR / "universe_expansion_paper_track.json",
+        "nav_key": "expanded_nav",
+        "baseline_key": "baseline_nav",
+        "decision_date": "2026-08-07",
+    },
+    {
+        "key": "combo",
+        "name": "Combo V5x35 + Momentum 25",
+        "path": OUTPUT_DIR / "combo_paper_track.json",
+        "nav_key": "combo_nav",
+        "baseline_key": "v5_only_nav",
+        "decision_date": "2026-08-11",
+    },
+]
+
+
+def _parse_iso_date(s: str):
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+def _load_paper_track_records(path: Path) -> list:
+    """Defensively load a paper-track NAV log. Never raises — a missing/short/
+    corrupt file just yields no records (mirrors signal_dashboard.py's helper
+    of the same name)."""
+    try:
+        if not path.exists():
+            return []
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            return []
+        return sorted(
+            (r for r in data if isinstance(r, dict) and r.get("date")),
+            key=lambda r: r["date"],
+        )
+    except Exception:
+        return []
+
+
+def _paper_track_posture(track: dict) -> tuple[str | None, str | None, float | None]:
+    """Return (latest_date, posture, delta_pct) for one paper-track's latest NAV
+    record. posture is 'ahead' / 'behind' / 'flat' (+-0.01% deadband, same threshold
+    signal_dashboard.py uses for display) or None if there's no usable record yet."""
+    records = _load_paper_track_records(track["path"])
+    if not records:
+        return None, None, None
+    latest = records[-1]
+    track_nav = latest.get(track["nav_key"])
+    baseline_nav = latest.get(track["baseline_key"])
+    if not isinstance(track_nav, (int, float)) or not isinstance(baseline_nav, (int, float)) or not baseline_nav:
+        return latest.get("date"), None, None
+    delta_pct = (track_nav - baseline_nav) / baseline_nav * 100
+    if delta_pct > 0.01:
+        posture = "ahead"
+    elif delta_pct < -0.01:
+        posture = "behind"
+    else:
+        posture = "flat"
+    return latest.get("date"), posture, delta_pct
+
+
+def _snapshot_papertrack_countdown(last_state: dict | None) -> dict:
+    """Persist {track_key: decision_date} once a track's decision-date countdown
+    trigger (#20) has fired, so it fires exactly once per decision date."""
+    prev = dict((last_state or {}).get("papertrack_countdown_alerted") or {})
+    try:
+        today_d = datetime.utcnow().date()
+        for _pt in _PAPER_TRACKS:
+            dd = _parse_iso_date(_pt["decision_date"])
+            if dd is None:
+                continue
+            days_left = (dd - today_d).days
+            if 0 <= days_left <= 7:
+                prev[_pt["key"]] = _pt["decision_date"]
+    except Exception:
+        pass
+    return prev
+
+
+def _snapshot_papertrack_posture() -> dict:
+    """Persist {track_key: 'ahead'|'behind'|'flat'} for the ahead/behind-flip
+    trigger (#21)."""
+    result: dict = {}
+    try:
+        for _pt in _PAPER_TRACKS:
+            _, posture, _ = _paper_track_posture(_pt)
+            if posture is not None:
+                result[_pt["key"]] = posture
+    except Exception:
+        pass
+    return result
+
+
+def _snapshot_ai_bubble_band(payload) -> str | None:
+    """Current ai_bubble_risk band for the materiality snapshot, or None if
+    the score isn't present (keeps old state files without the key from
+    false-firing trigger #18 on the first run after this field is added)."""
+    try:
+        ai_bubble = getattr(payload, "ai_bubble_risk", None) or {}
+        ai_score = ai_bubble.get("score")
+        if ai_score is None:
+            return None
+        from ai_bubble_risk import ai_bubble_band as _ai_band
+        return _ai_band(ai_score)
+    except Exception:
+        return None
+
+
+def _snapshot_hysa_tier(payload) -> int | None:
+    """Current HYSA crash dry-powder tier (0-3, STRATEGY.md §11) for the materiality
+    snapshot, or None if hysa_status isn't present on the payload (keeps old state
+    files without the key from false-firing the new trigger on the first run after
+    this field is added — same defensive pattern as _snapshot_ai_bubble_band)."""
+    try:
+        hysa_status = getattr(payload, "hysa_status", None) or {}
+        tier = hysa_status.get("tier")
+        if tier is None:
+            return None
+        return int(tier)
+    except Exception:
+        return None
+
+
+def _load_broad_sleeve_from_shadow() -> list[str]:
+    """Read the broad-universe momentum sleeve tickers from the latest shadow decision.
+
+    Uses the shadow log (output/shadow_decisions.jsonl) written by runner.py so this
+    is a fast file read, not a fresh yfinance download. Returns [] on any failure.
+    """
+    path = OUTPUT_DIR / "shadow_decisions.jsonl"
+    if not path.exists():
+        return []
+    try:
+        last_line = ""
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                stripped = line.strip()
+                if stripped:
+                    last_line = stripped
+        if not last_line:
+            return []
+        entry = json.loads(last_line)
+        sleeve = (entry.get("blend_candidate_broad") or {}).get("sleeve") or {}
+        return list(sleeve.get("tickers") or [])
+    except Exception:
+        return []
+
+
 def _epu_band(epu: float) -> str:
     if epu >= 450: return "HIGH"
     if epu >= 300: return "ELEVATED"
@@ -986,9 +1292,20 @@ def _regime_signature(mh: dict) -> str:
     return f"{_vix_band(vix)}|{inverted}|{_epu_band(epu)}"
 
 
+def _load_options_sentiment_state() -> str:
+    """Return current options sentiment label from cache, or 'NEUTRAL' on failure."""
+    try:
+        _p = OUTPUT_DIR / "options_flow_sentiment.json"
+        if _p.exists():
+            return json.load(open(_p)).get("sentiment", "NEUTRAL")
+    except Exception:
+        pass
+    return "NEUTRAL"
+
+
 def _load_notifier_state() -> dict | None:
     try:
-        return json.load(open(NOTIFIER_STATE_PATH))
+        return json.load(open(_notifier_state_path()))
     except Exception:
         return None
 
@@ -996,13 +1313,76 @@ def _load_notifier_state() -> dict | None:
 def _save_notifier_state(state: dict) -> None:
     try:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        with open(NOTIFIER_STATE_PATH, "w", encoding="utf-8") as f:
+        with open(_notifier_state_path(), "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2)
     except Exception as e:
         logger.warning("Failed to save notifier state: %s", e)
 
 
-def _snapshot_current_state(payload, buckets: dict) -> dict:
+def _snapshot_implied_move_high() -> list[str]:
+    """Return list of HELD tickers currently with options-implied move > 8%.
+    Used to track state for the delta-based trigger #12 in _check_materiality."""
+    try:
+        from implied_move import _load_cache, CACHE_PATH
+        _impl_cache = _load_cache(CACHE_PATH)
+        if not _impl_cache:
+            return []
+        _uni_path = Path(__file__).parent / "universe.yaml"
+        if not _uni_path.exists():
+            return []
+        _uni_data = yaml.safe_load(open(_uni_path))
+        _held: set[str] = set()
+        for _ac_data in _uni_data.get("accounts", {}).values():
+            _held.update(_ac_data.get("current_holdings", []))
+        high = []
+        for _tk in _held:
+            _entry = _impl_cache.get(_tk)
+            if isinstance(_entry, dict):
+                _mv = _entry.get("value", float("nan"))
+                if _mv == _mv and _mv > 0.08:
+                    high.append(_tk)
+        return sorted(high)
+    except Exception:
+        return []
+
+
+def _snapshot_8k_accessions() -> list[str]:
+    """Return accession numbers of 8-K filings for held tickers in the last 24h."""
+    try:
+        _uni_path = Path(__file__).parent / "universe.yaml"
+        if not _uni_path.exists():
+            return []
+        _held8k: list[str] = []
+        for _ac8k in yaml.safe_load(open(_uni_path)).get("accounts", {}).values():
+            _held8k.extend(_ac8k.get("current_holdings", []))
+        if not _held8k:
+            return []
+        from sec_8k_monitor import get_8k_alerts
+        return [f["accession_number"] for f in get_8k_alerts(_held8k)]
+    except Exception:
+        return []
+
+
+def _snapshot_negative_news_tickers() -> list[str]:
+    """Return held tickers with strong negative news sentiment (score < -0.5)."""
+    try:
+        _uni_path = Path(__file__).parent / "universe.yaml"
+        if not _uni_path.exists():
+            return []
+        import yaml as _yaml_nn
+        _held_nn: list[str] = []
+        for _ac_nn in _yaml_nn.safe_load(open(_uni_path)).get("accounts", {}).values():
+            _held_nn.extend(_ac_nn.get("current_holdings", []))
+        if not _held_nn:
+            return []
+        from news_sentiment import get_news_sentiment as _gns_snap
+        _ns_data = _gns_snap(_held_nn)
+        return sorted(t for t, v in _ns_data.items() if v.get("score", 0) < -0.5)
+    except Exception:
+        return []
+
+
+def _snapshot_current_state(payload, buckets: dict, monthly_checklist_appended: bool = False) -> dict:
     """Build the state dict that will be persisted after a successful send."""
     mh = payload.market_health
     cr = mh.get("crash_risk_score", 50)
@@ -1038,8 +1418,62 @@ def _snapshot_current_state(payload, buckets: dict) -> dict:
     except Exception:
         pass
 
+    # Concentration flags snapshot — {ticker: "OVERWEIGHT" | "WATCH" | "OK"}
+    concentration_flags: dict = {}
+    try:
+        import yaml as _yaml2
+        _uni2 = Path(__file__).parent / "universe.yaml"
+        _uni_data2 = _yaml2.safe_load(open(_uni2)) if _uni2.exists() else {}
+        from factor_exposure import compute_concentration_report as _ccr
+        _conc_rep = _ccr(_uni_data2)
+        concentration_flags = {t: v["flag"] for t, v in _conc_rep.items()}
+    except Exception:
+        pass
+
+    # Carry forward ex-div alerted map from prior state, adding any newly upcoming events
+    _exdiv_alerted: dict = {}
+    try:
+        _prior_state = _load_notifier_state()
+        _exdiv_alerted = dict((_prior_state or {}).get("last_exdiv_alerted", {}))
+        _uni_xd2 = Path(__file__).parent / "universe.yaml"
+        if _uni_xd2.exists():
+            _held_xd2: list[str] = []
+            for _ac_xd2 in yaml.safe_load(open(_uni_xd2)).get("accounts", {}).values():
+                _held_xd2.extend(_ac_xd2.get("current_holdings", []))
+            if _held_xd2:
+                from earnings import get_upcoming_exdivs as _gxd
+                _xd_list2 = _gxd(_held_xd2, days_ahead=2,
+                                   cache_path=str(Path(__file__).parent / "output" / "earnings_calendar.json"))
+                for _xd2 in _xd_list2:
+                    _exdiv_alerted[_xd2["ticker"]] = _xd2["ex_date"]
+    except Exception:
+        pass
+
+    # Insider large purchase snapshot — {ticker:date} keys for dedup
+    insider_purchases: list[str] = []
+    try:
+        import yaml as _yaml_ins_snap
+        _uni_ins_snap = Path(__file__).parent / "universe.yaml"
+        if _uni_ins_snap.exists():
+            _held_ins_snap: list[str] = []
+            for _ac_ins_s in _yaml_ins_snap.safe_load(open(_uni_ins_snap)).get("accounts", {}).values():
+                _held_ins_snap.extend(_ac_ins_s.get("current_holdings", []))
+            from insider_tracker import get_insider_sentiment as _get_ins_snap
+            for _tk_snap in _held_ins_snap:
+                _d = _get_ins_snap(_tk_snap)
+                if _d.get("large_purchase"):
+                    _lt = _d.get("last_transaction") or {}
+                    _dt = _lt.get("transaction_date", "")
+                    insider_purchases.append(f"{_tk_snap}:{_dt}")
+    except Exception:
+        pass
+
+    prev_checklist_month = (_load_notifier_state() or {}).get("last_monthly_checklist_month")
+    checklist_month = _current_month_str() if monthly_checklist_appended else prev_checklist_month
+
     return {
         "last_sent_at": datetime.utcnow().isoformat(),
+        "last_monthly_checklist_month": checklist_month,
         "last_crash_band": _crash_band(cr),
         "last_high_conviction_buys": high_conv_buys,
         "last_sell_triages": sell_triages,
@@ -1048,8 +1482,154 @@ def _snapshot_current_state(payload, buckets: dict) -> dict:
         "has_major_drawdown": has_major_drawdown,
         "last_cash_buffer_band": cb_band,
         "last_cash_buffer_pct": cb_pct,
+        "last_ai_bubble_band": _snapshot_ai_bubble_band(payload),
+        "last_hysa_tier": _snapshot_hysa_tier(payload),
         "last_v7_leverage_active": v7_lev_active,
+        "last_momentum_sleeve": _load_broad_sleeve_from_shadow(),
+        "last_options_sentiment": _load_options_sentiment_state(),
+        "last_concentration_flags": concentration_flags,
+        "last_implied_move_high": _snapshot_implied_move_high(),
+        "last_exdiv_alerted": _exdiv_alerted,
+        "last_8k_accessions": _snapshot_8k_accessions(),
+        "last_negative_news_tickers": _snapshot_negative_news_tickers(),
+        "last_insider_purchases": insider_purchases,
+        "last_econ_alerts": _snapshot_econ_alerts(),
+        "papertrack_countdown_alerted": _snapshot_papertrack_countdown(_load_notifier_state()),
+        "last_papertrack_posture": _snapshot_papertrack_posture(),
     }
+
+
+def _snapshot_econ_alerts() -> dict:
+    """Build {event_name: date_str} for HIGH events within 2 days — for trigger #17 dedup."""
+    try:
+        from economic_calendar import get_upcoming_events as _gee
+        return {
+            e["name"]: e["date"]
+            for e in _gee(days_ahead=2)
+            if e["impact"] == "HIGH" and e["days_until"] == 1
+        }
+    except Exception:
+        return {}
+
+
+def _current_month_str() -> str:
+    return datetime.utcnow().strftime("%Y-%m")
+
+
+def _should_append_monthly_checklist(last_state: dict | None) -> bool:
+    """True on the first materially-sent alert of a new calendar month."""
+    last_month = (last_state or {}).get("last_monthly_checklist_month")
+    return last_month != _current_month_str()
+
+
+def _wash_sale_clear_date(ticker: str, recent_orders: list[dict]) -> str | None:
+    """Latest BUY of `ticker` in recent_orders + 30 days, or None if no recent buy."""
+    latest_buy = None
+    for order in recent_orders:
+        if (order.get("action") or "").upper() != "BUY":
+            continue
+        if (order.get("symbol") or "").upper() != ticker.upper():
+            continue
+        try:
+            ts = datetime.fromisoformat(order.get("timestamp") or "")
+        except Exception:
+            continue
+        if latest_buy is None or ts > latest_buy:
+            latest_buy = ts
+    if latest_buy is None:
+        return None
+    return (latest_buy + timedelta(days=30)).date().isoformat()
+
+
+def _build_tlh_checklist_items(prices: dict[str, float]) -> list[str]:
+    """Concrete tax-loss-harvest actions from cost_basis.py candidates. Cache/state
+    only — no live fetch beyond the price map the caller already has in hand."""
+    try:
+        from cost_basis import get_tlh_candidates, load_recent_orders
+
+        uni_path = Path(__file__).parent / "universe.yaml"
+        if not uni_path.exists():
+            return []
+        universe = yaml.safe_load(open(uni_path)) or {}
+        cb = universe.get("cost_basis") or {}
+        if not cb:
+            return []
+        tlh_prices = {tk: prices.get(tk, 0) for tk in cb}
+        tlh_prices = {tk: p for tk, p in tlh_prices.items() if p > 0}
+        if not tlh_prices:
+            return []
+        recent_orders = load_recent_orders()
+        candidates = get_tlh_candidates(cb, tlh_prices, recent_orders=recent_orders)
+
+        items = []
+        for c in candidates:
+            if c["unrealized_loss_dollars"] >= 0:
+                continue
+            shares = cb.get(c["ticker"], {}).get("shares", 0)
+            tax_saving = abs(c["unrealized_loss_dollars"]) * 0.24
+            if c["safe_to_sell"]:
+                wash_status = "wash-sale window clear"
+            else:
+                clear_date = _wash_sale_clear_date(c["ticker"], recent_orders)
+                wash_status = (
+                    f"wash-sale window blocked until {clear_date}" if clear_date
+                    else "wash-sale window blocked (recent buy — wait 30d)"
+                )
+            items.append(
+                f"Harvest {c['ticker']}: sell {shares:g} sh "
+                f"(loss ${abs(c['unrealized_loss_dollars']):,.0f}, est. tax saving "
+                f"${tax_saving:,.0f} at 24% bracket), replace with {c['replacement_ticker']}, "
+                f"{wash_status}"
+            )
+        return items
+    except Exception as e:
+        logger.warning("TLH checklist build failed: %s", e)
+        return []
+
+
+def _build_asset_location_checklist_items(asset_location_actions) -> list[str]:
+    """Concrete asset-location actions from asset_location.py's cached rebalance actions."""
+    try:
+        actions = (
+            asset_location_actions.get("actions")
+            if isinstance(asset_location_actions, dict) else asset_location_actions
+        )
+        if not actions:
+            return []
+        items = []
+        for a in actions:
+            ticker = a.get("ticker")
+            target = a.get("target_account")
+            drag = a.get("alpha_estimate_per_year_dollars", 0) or 0
+            if not ticker or not target or drag <= 0:
+                continue
+            if a.get("action_type") == "PARTIAL_TRANSFER":
+                shares = a.get("shares")
+                shares_str = f"{shares:g} sh" if shares else "position"
+                items.append(
+                    f"Transfer {ticker}: sell {shares_str} from "
+                    f"{a.get('source_account', '?')}, move to {target} "
+                    f"(currently suboptimal location, est. annual tax drag ${drag:,.0f})"
+                )
+            else:
+                items.append(
+                    f"Redirect future buys of {ticker} to {target} "
+                    f"(currently suboptimal location, est. annual tax drag ${drag:,.0f})"
+                )
+        return items
+    except Exception as e:
+        logger.warning("Asset-location checklist build failed: %s", e)
+        return []
+
+
+def build_monthly_tax_checklist(payload, asset_location_actions) -> list[str]:
+    """Combine TLH + asset-location items into the monthly checklist body lines.
+
+    Returns [] when there's nothing actionable — caller renders the
+    'nothing actionable' line in that case.
+    """
+    prices = {s.ticker: getattr(s, "current_price", 0) or 0 for s in payload.signals}
+    return _build_tlh_checklist_items(prices) + _build_asset_location_checklist_items(asset_location_actions)
 
 
 def _check_materiality(payload, buckets: dict, last_state: dict | None) -> tuple[bool, list[str]]:
@@ -1077,7 +1657,13 @@ def _check_materiality(payload, buckets: dict, last_state: dict | None) -> tuple
     curr_buys = set(d["sig"].ticker for d in buckets.get("dca_high", []))
     new_buys = curr_buys - prev_buys
     if new_buys:
-        reasons.append(f"New HIGH-conviction BUY: {', '.join(sorted(new_buys))}")
+        # Enrich with inst_score from cache for actionable context
+        _inst_cache = _load_json(OUTPUT_DIR / "institutional_cache.json", {}).get("ticker_sentiment", {})
+        buy_details = []
+        for tk in sorted(new_buys):
+            score = _inst_cache.get(tk, {}).get("score", None)
+            buy_details.append(f"{tk} (inst {score:.2f})" if score is not None else tk)
+        reasons.append(f"New BUY signal: {', '.join(buy_details)} — inst_score cleared threshold, see body for order size")
 
     # 3. New SELL triage ticker
     prev_triages = set(last_state.get("last_sell_triages", []))
@@ -1087,7 +1673,7 @@ def _check_materiality(payload, buckets: dict, last_state: dict | None) -> tuple
     )
     new_triages = curr_triages - prev_triages
     if new_triages:
-        reasons.append(f"New SELL triage: {', '.join(sorted(new_triages))}")
+        reasons.append(f"New SELL signal: {', '.join(sorted(new_triages))} — institutions reducing, see body for action")
 
     # 4. New TRIGGERED stop with -8%+ severity
     trailing = _load_json(OUTPUT_DIR / "trailing_stops.json", [])
@@ -1098,8 +1684,15 @@ def _check_materiality(payload, buckets: dict, last_state: dict | None) -> tuple
     )
     prev_triggered = set(last_state.get("last_triggered_stops", []))
     new_triggered = curr_triggered - prev_triggered
-    if new_triggered:
-        reasons.append(f"New TRIGGERED stop (>-8%): {', '.join(sorted(new_triggered))}")
+    new_triggered_conviction = sorted(t for t in new_triggered if t in CONVICTION_HOLDS)
+    new_triggered_exit = sorted(t for t in new_triggered if t not in CONVICTION_HOLDS)
+    if new_triggered_exit:
+        reasons.append(f"Trailing stop TRIGGERED (>-8%): {', '.join(new_triggered_exit)} — exit recommended today")
+    if new_triggered_conviction:
+        reasons.append(
+            f"Trailing stop TRIGGERED (>-8%) on CONVICTION HOLD: {', '.join(new_triggered_conviction)}"
+            " — do not sell, re-validate thesis"
+        )
 
     # 5. Regime signature changed
     curr_sig = _regime_signature(mh)
@@ -1124,10 +1717,14 @@ def _check_materiality(payload, buckets: dict, last_state: dict | None) -> tuple
     if prev_cb_band is not None and curr_cb_band != prev_cb_band:
         prev_cb_pct = last_state.get("last_cash_buffer_pct", 0)
         verb = "entered" if curr_cb_pct > prev_cb_pct else "dropped to"
-        action = "move to" if curr_cb_pct > prev_cb_pct else "release down to"
+        action = (
+            f"SELL enough risky holdings to raise cash to {curr_cb_pct}%"
+            if curr_cb_pct > prev_cb_pct
+            else f"BUY back toward normal allocation; keep {curr_cb_pct}% cash"
+        )
         reasons.append(
-            f"CASH-BUFFER: VIX {vix:.1f} {verb} {curr_cb_band} band -> "
-            f"{action} {curr_cb_pct}% cash sleeve (was {prev_cb_pct}%)"
+            f"CASH TARGET: VIX {vix:.1f} {verb} {curr_cb_band} band -> "
+            f"{action} (was {prev_cb_pct}%)"
         )
 
     # 8. V7 leverage sleeve state changed — operator must manually rebalance TQQQ
@@ -1154,6 +1751,351 @@ def _check_materiality(payload, buckets: dict, last_state: dict | None) -> tuple
                 reasons.append(
                     f"V7 LEVERAGE OFF: VIX {curr_vix:.1f} crossed above {lev_vix_max} -> "
                     f"exit {lev_ticker} position, revert to V5 signal-driven allocation"
+                )
+    except Exception:
+        pass
+
+    # 10. Momentum sleeve rebalance — fires when the broad-universe momentum sleeve
+    #     membership changes AND we're near month-end (within 3 calendar days) OR
+    #     it's been >25 days since the last alert (catches any missed month boundary).
+    #     Reads from shadow_decisions.jsonl (no fresh yfinance download needed).
+    try:
+        curr_sleeve = _load_broad_sleeve_from_shadow()
+        prev_sleeve = list(last_state.get("last_momentum_sleeve") or [])
+        if curr_sleeve:
+            from frozen_candidates import get_momentum_sleeve_changes
+            sleeve_delta = get_momentum_sleeve_changes(prev_sleeve, curr_sleeve)
+            has_sleeve_changes = bool(sleeve_delta["added"] or sleeve_delta["dropped"])
+            if has_sleeve_changes:
+                import calendar as _cal
+                _today = datetime.utcnow().date()
+                last_dom = _cal.monthrange(_today.year, _today.month)[1]
+                near_month_end = (_today.day >= last_dom - 3)
+                last_sent_str = last_state.get("last_sent_at", "")
+                days_since = 999.0
+                if last_sent_str:
+                    try:
+                        days_since = (datetime.utcnow() - datetime.fromisoformat(last_sent_str)).total_seconds() / 86400
+                    except Exception:
+                        pass
+                if near_month_end or days_since >= 25:
+                    added = sleeve_delta["added"]
+                    dropped = sleeve_delta["dropped"]
+                    held = sleeve_delta["held"]
+                    n_add, n_drop, n_hold = len(added), len(dropped), len(held)
+                    reasons.append("MONTHLY BUY/SELL UPDATE:")
+                    if added:
+                        reasons.append(
+                            f"  BUY: {', '.join(added)} (+{n_add} new {'entry' if n_add == 1 else 'entries'})"
+                        )
+                    if dropped:
+                        reasons.append(
+                            f"  SELL: {', '.join(dropped)} (-{'exited' if n_drop == 1 else f'{n_drop} exited'})"
+                        )
+                    reasons.append(
+                        f"  HOLD: {n_hold} unchanged {'ticker' if n_hold == 1 else 'tickers'}"
+                    )
+                    reasons.append(
+                        f"  Target: keep this strategy at 25% of portfolio, split evenly across {len(curr_sleeve)} tickers"
+                    )
+    except Exception:
+        pass
+
+    # 11. Options sentiment flip (BEARISH/NEUTRAL/BULLISH) — informational,
+    #     requires no position change but flags a shift in market hedging activity.
+    try:
+        _opts_cache_path = Path(__file__).parent / "output" / "options_flow_sentiment.json"
+        if _opts_cache_path.exists():
+            import json as _json
+            _opts_data = _json.loads(_opts_cache_path.read_text(encoding="utf-8"))
+            curr_opts_sentiment = _opts_data.get("sentiment", "NEUTRAL")
+            prev_opts_sentiment = last_state.get("last_options_sentiment")
+            if prev_opts_sentiment is not None and curr_opts_sentiment != prev_opts_sentiment:
+                _agg = _opts_data.get("aggregate", float("nan"))
+                _agg_str = f"{_agg:.2f}" if _agg == _agg else "N/A"
+                reasons.append(
+                    f"OPTIONS SENTIMENT: flipped {prev_opts_sentiment} -> {curr_opts_sentiment} "
+                    f"(aggregate P/C ratio: {_agg_str})"
+                )
+    except Exception:
+        pass
+
+    # 12. Implied-move warning: new HELD positions with options pricing +-8%+ weekly move.
+    #     Delta-based: only fires when a ticker newly crosses the threshold vs last alert.
+    #     Uses the on-disk cache only (no live fetch) so this never blocks or errors.
+    try:
+        from implied_move import _load_cache, CACHE_PATH
+        _impl_cache = _load_cache(CACHE_PATH)
+        if _impl_cache:
+            _uni_path = Path(__file__).parent / "universe.yaml"
+            if _uni_path.exists():
+                import yaml as _yaml
+                _uni_data = _yaml.safe_load(open(_uni_path))
+                _held_tickers_set: set[str] = set()
+                for _ac_data in _uni_data.get("accounts", {}).values():
+                    _held_tickers_set.update(_ac_data.get("current_holdings", []))
+                if "last_implied_move_high" in last_state:
+                    _prev_impl_high = set(last_state.get("last_implied_move_high") or [])
+                    _curr_impl_high: set[str] = set()
+                    for _tk in _held_tickers_set:
+                        _entry = _impl_cache.get(_tk)
+                        if not isinstance(_entry, dict):
+                            continue
+                        _mv = _entry.get("value", float("nan"))
+                        if _mv == _mv and _mv > 0.08:  # NaN-safe, threshold +-8%
+                            _curr_impl_high.add(_tk)
+                    _new_impl_high = _curr_impl_high - _prev_impl_high
+                    for _tk in sorted(_new_impl_high):
+                        _mv_val = _impl_cache[_tk].get("value", 0)
+                        reasons.append(
+                            f"WARNING: {_tk} options pricing a +-{_mv_val * 100:.1f}% move this week"
+                        )
+    except Exception:
+        pass
+
+    # 13. Portfolio concentration flag changed (WATCH->OVERWEIGHT or OVERWEIGHT->WATCH).
+    #     Only fires when prior flags exist in state (first run initializes silently).
+    if "last_concentration_flags" in last_state:
+        try:
+            import yaml as _yaml3
+            _uni3 = Path(__file__).parent / "universe.yaml"
+            _uni_data3 = _yaml3.safe_load(open(_uni3)) if _uni3.exists() else {}
+            from factor_exposure import compute_concentration_report as _ccr2
+            _curr_conc = _ccr2(_uni_data3)
+            _prev_flags = last_state.get("last_concentration_flags", {})
+            for _tk, _info in _curr_conc.items():
+                _curr_flag = _info["flag"]
+                _prev_flag = _prev_flags.get(_tk, "OK")
+                if _curr_flag == _prev_flag:
+                    continue
+                if "OVERWEIGHT" in (_curr_flag, _prev_flag) or "WATCH" in (_curr_flag, _prev_flag):
+                    reasons.append(
+                        f"CONCENTRATION: {_tk} {_prev_flag} -> {_curr_flag} "
+                        f"({_info['pct']:.1f}% of portfolio, ${_info['dollar_value']:,.0f})"
+                    )
+        except Exception:
+            pass
+
+    # 14. Ex-dividend alert: any held ticker going ex-div within 2 trading days.
+    #     Uses get_upcoming_exdivs from earnings.py (24h cache). Fires once per
+    #     event — {ticker: ex_date} persisted in last_exdiv_alerted.
+    try:
+        _uni_path_xd = Path(__file__).parent / "universe.yaml"
+        if _uni_path_xd.exists():
+            import yaml as _yaml_xd
+            _uni_xd = _yaml_xd.safe_load(open(_uni_path_xd))
+            _held_xd: list[str] = []
+            for _ac_xd in _uni_xd.get("accounts", {}).values():
+                _held_xd.extend(_ac_xd.get("current_holdings", []))
+            if _held_xd:
+                from earnings import get_upcoming_exdivs
+                _xd_cache_path = str(Path(__file__).parent / "output" / "earnings_calendar.json")
+                _upcoming_xd = get_upcoming_exdivs(_held_xd, days_ahead=2, cache_path=_xd_cache_path)
+                _prev_xd_alerted: dict = last_state.get("last_exdiv_alerted", {})
+                for _xd in _upcoming_xd:
+                    _xd_tk = _xd["ticker"]
+                    _xd_date = _xd["ex_date"]
+                    if _prev_xd_alerted.get(_xd_tk) == _xd_date:
+                        continue  # already alerted for this event
+                    _amt = _xd.get("amount", 0.0)
+                    _yld = _xd.get("yield_pct", 0.0)
+                    _days = _xd.get("days_until", 0)
+                    _amt_str = f"${_amt:.2f}/share" if _amt > 0 else "amount unknown"
+                    _yld_str = f", {_yld:.1f}% yield" if _yld > 0 else ""
+                    _day_str = "today" if _days == 0 else f"in {_days} day{'s' if _days != 1 else ''}"
+                    reasons.append(
+                        f"{_xd_tk} goes ex-dividend {_day_str} ({_xd_date})"
+                        f" — {_amt_str}{_yld_str}. Buy before {_xd_date} to receive dividend."
+                    )
+    except Exception:
+        pass
+
+    # 14. SEC 8-K filings for held tickers — new material event filings
+    try:
+        _uni_8k = Path(__file__).parent / "universe.yaml"
+        if _uni_8k.exists():
+            _held_8k: list[str] = []
+            for _ac_8k in yaml.safe_load(open(_uni_8k)).get("accounts", {}).values():
+                _held_8k.extend(_ac_8k.get("current_holdings", []))
+            if _held_8k:
+                from sec_8k_monitor import get_8k_alerts
+                _8k_filings = get_8k_alerts(_held_8k)
+                _prev_8k_accns = set(last_state.get("last_8k_accessions", []))
+                for _f8k in _8k_filings:
+                    if _f8k["accession_number"] not in _prev_8k_accns:
+                        reasons.append(
+                            f"{_f8k['ticker']} filed 8-K ({_f8k['filing_date']})"
+                            f" — review before trading: {_f8k['url']}"
+                        )
+    except Exception:
+        pass
+
+    # 15. Strong negative news sentiment: newly-negative held tickers (score < -0.5)
+    try:
+        _uni_neg_news = Path(__file__).parent / "universe.yaml"
+        if _uni_neg_news.exists():
+            import yaml as _yaml_neg
+            _held_neg: list[str] = []
+            for _ac_neg in _yaml_neg.safe_load(open(_uni_neg_news)).get("accounts", {}).values():
+                _held_neg.extend(_ac_neg.get("current_holdings", []))
+            if _held_neg:
+                from news_sentiment import get_news_sentiment as _gns_mat
+                _ns_mat = _gns_mat(_held_neg)
+                _curr_neg_tickers = {t for t, v in _ns_mat.items() if v.get("score", 0) < -0.5}
+                _prev_neg_tickers = set(last_state.get("last_negative_news_tickers", []))
+                _newly_neg = _curr_neg_tickers - _prev_neg_tickers
+                for _neg_t in sorted(_newly_neg):
+                    _neg_entry = _ns_mat.get(_neg_t, {})
+                    _neg_score = _neg_entry.get("score", 0.0)
+                    _neg_hl = _neg_entry.get("top_headline", "")
+                    _msg = f"{_neg_t} strong negative news (score {_neg_score:+.2f})"
+                    if _neg_hl:
+                        _msg += f": {_neg_hl[:80]}"
+                    reasons.append(_msg)
+    except Exception:
+        pass
+
+    # 16. Insider large purchase: any held ticker with CEO/CFO buy > $100k
+    try:
+        import yaml as _yaml_ins
+        _uni_ins = Path(__file__).parent / "universe.yaml"
+        if _uni_ins.exists():
+            _held_ins: list[str] = []
+            for _ac_ins in _yaml_ins.safe_load(open(_uni_ins)).get("accounts", {}).values():
+                _held_ins.extend(_ac_ins.get("current_holdings", []))
+            if _held_ins:
+                from insider_tracker import get_insider_sentiment as _get_ins_mat
+                _prev_ins_purchases: set = set(last_state.get("last_insider_purchases", []))
+                for _ins_tk in _held_ins:
+                    _ins_data = _get_ins_mat(_ins_tk)
+                    if not _ins_data.get("large_purchase"):
+                        continue
+                    _ins_last = _ins_data.get("last_transaction") or {}
+                    _ins_date = _ins_last.get("transaction_date", "")
+                    _dedup_key = f"{_ins_tk}:{_ins_date}"
+                    if _dedup_key in _prev_ins_purchases:
+                        continue
+                    _ins_role = _ins_last.get("role", "Executive")
+                    _ins_shares = int(_ins_last.get("shares", 0))
+                    _ins_price = _ins_last.get("price_per_share", 0)
+                    _ins_val = _ins_last.get("dollar_value", 0)
+                    reasons.append(
+                        f"{_ins_tk} insider purchase: {_ins_role} bought "
+                        f"{_ins_shares:,} shares @ ${_ins_price:.0f} "
+                        f"(${_ins_val:,.0f} on {_ins_date}) — strong conviction signal"
+                    )
+    except Exception:
+        pass
+
+    # 17. HIGH-impact economic event exactly 1 day away — gives operator time to act.
+    #     Deduped via last_econ_alerts: {event_name: date_str} in notifier state.
+    try:
+        from economic_calendar import get_upcoming_events as _get_econ_events
+        _ec_events = _get_econ_events(days_ahead=2)
+        _prev_econ_alerted: dict = last_state.get("last_econ_alerts", {})
+        for _ec in _ec_events:
+            if _ec["impact"] != "HIGH" or _ec["days_until"] != 1:
+                continue
+            _ec_key = _ec["name"]
+            _ec_date = _ec["date"]
+            if _prev_econ_alerted.get(_ec_key) == _ec_date:
+                continue  # already alerted for this exact event
+            reasons.append(
+                f"TOMORROW: {_ec['name']} ({_ec['date']}) — HIGH-impact macro release. "
+                f"Consider reducing size on open positions. {_ec['description']}"
+            )
+    except Exception:
+        pass
+
+    # 18. AI-bubble risk band crossed — informational only (does not affect gates/
+    #     sizing), but Eric's crash thesis is specifically AI-led, so a band change
+    #     is worth surfacing the same way the V4 cash-buffer band is (trigger #7).
+    try:
+        ai_bubble = getattr(payload, "ai_bubble_risk", None) or {}
+        ai_score = ai_bubble.get("score")
+        if ai_score is not None:
+            from ai_bubble_risk import ai_bubble_band as _ai_band
+            curr_ai_band = _ai_band(ai_score)
+            prev_ai_band = last_state.get("last_ai_bubble_band")
+            if prev_ai_band is not None and curr_ai_band != prev_ai_band:
+                reasons.append(
+                    f"AI-BUBBLE RISK: {prev_ai_band} -> {curr_ai_band} band "
+                    f"({ai_score:.0f}/100, {ai_bubble.get('label', 'UNKNOWN')}) — informational, "
+                    f"see dashboard AI-bubble section for sub-indicator breakdown"
+                )
+    except Exception:
+        pass
+
+    # 19. HYSA crash dry-powder tier crossed (STRATEGY.md §11) — fires both
+    #     directions, mirroring the V4 cash-buffer band trigger (#7). hysa_tier_monitor
+    #     computes the tier into the daily payload but nothing alerted on it before
+    #     this trigger, so Eric had no way to know a SPY drawdown crossed a deploy
+    #     threshold without manually running should_deploy_today().
+    try:
+        hysa_status = getattr(payload, "hysa_status", None) or {}
+        curr_hysa_tier = hysa_status.get("tier")
+        prev_hysa_tier = last_state.get("last_hysa_tier")
+        if curr_hysa_tier is not None and prev_hysa_tier is not None and curr_hysa_tier != prev_hysa_tier:
+            spy_dd = hysa_status.get("spy_drawdown_pct", 0.0)
+            amount = hysa_status.get("amount_eligible", 0)
+            verb = "engaged" if curr_hysa_tier > prev_hysa_tier else "released from"
+            if curr_hysa_tier > prev_hysa_tier:
+                action = f"deploy ~${amount:,.0f} per STRATEGY.md §11 Tier {curr_hysa_tier} plan"
+            else:
+                action = "hold at current tier's deployment; no further action required"
+            reasons.append(
+                f"HYSA TIER: {verb} Tier {curr_hysa_tier} (was Tier {prev_hysa_tier}) — "
+                f"SPY {spy_dd:.1%} from 60d peak -> {action}"
+            )
+    except Exception:
+        pass
+
+    # 20. Paper-track decision-date countdown — fires ONCE when a Gate-5 paper-track's
+    #     decision date is <=7 days away. These decisions are operator-scheduled
+    #     (CLAUDE.md "Active paper-tracks"); if Eric misses one, a month of live NAV
+    #     tracking goes to waste with no promote/reject action taken.
+    try:
+        today_d = datetime.utcnow().date()
+        prev_countdown_alerted = dict(last_state.get("papertrack_countdown_alerted") or {})
+        for _pt in _PAPER_TRACKS:
+            dd = _parse_iso_date(_pt["decision_date"])
+            if dd is None:
+                continue
+            days_left = (dd - today_d).days
+            if days_left < 0 or days_left > 7:
+                continue
+            if prev_countdown_alerted.get(_pt["key"]) == _pt["decision_date"]:
+                continue  # already alerted for this decision date
+            _, posture, delta_pct = _paper_track_posture(_pt)
+            posture_str = (
+                f"{posture} of baseline ({delta_pct:+.2f}%)" if posture and delta_pct is not None
+                else "no records yet"
+            )
+            reasons.append(
+                f"PAPER-TRACK DECISION IN {days_left}d: {_pt['name']} decides "
+                f"{_pt['decision_date']} — currently tracking {posture_str}. "
+                f"See CLAUDE.md Promotion protocol + output/{_pt['path'].name}."
+            )
+    except Exception:
+        pass
+
+    # 21. Paper-track ahead/behind posture flip — fires when a track's NAV-vs-baseline
+    #     posture crosses from ahead to behind or vice versa since the last alert.
+    #     'flat' (+-0.01% deadband) is a stable non-firing state so tiny NAV wobbles
+    #     near zero don't spam; only a genuine ahead<->behind reversal fires.
+    try:
+        prev_postures = dict(last_state.get("last_papertrack_posture") or {})
+        for _pt in _PAPER_TRACKS:
+            _, posture, delta_pct = _paper_track_posture(_pt)
+            if posture not in ("ahead", "behind"):
+                continue
+            prev_posture = prev_postures.get(_pt["key"])
+            if prev_posture not in ("ahead", "behind"):
+                continue  # no valid prior posture to compare against — skip silently
+            if posture != prev_posture:
+                reasons.append(
+                    f"PAPER-TRACK: {_pt['name']} flipped {posture.upper()} baseline "
+                    f"({delta_pct:+.2f}% vs baseline, was {prev_posture.upper()})"
                 )
     except Exception:
         pass
@@ -1267,11 +2209,13 @@ def send_alert(payload, config: dict | None = None) -> dict:
         n_triage = len(buckets["triage"])
         n_dca = len(buckets["dca_high"])
         if n_triage:
-            subject = f"⚠️ pocket-quant {today} — {n_triage} TRIAGE"
+            plural = "s" if n_triage != 1 else ""
+            subject = f"pocket-quant {today}: {n_triage} item{plural} need your attention"
         elif n_dca:
-            subject = f"💰 pocket-quant {today} — {n_dca} DCA candidate{'s' if n_dca > 1 else ''}"
+            plural = "s" if n_dca > 1 else ""
+            subject = f"pocket-quant {today}: {n_dca} buy candidate{plural} to review"
         else:
-            subject = f"✓ pocket-quant {today} — no actions"
+            subject = f"pocket-quant {today}: no actions needed"
 
     if directive:
         html = _build_email_html_v3(directive, changes)
@@ -1281,6 +2225,69 @@ def send_alert(payload, config: dict | None = None) -> dict:
         html = _build_email_html(payload, buckets, changes)
         plain = format_digest(payload)
         sms = _build_sms(payload, buckets, changes)
+
+    # Data-quality banner (Problem A, 2026-07-07): if today's payload was built
+    # from stale 13F data or an invalid market-health read, Eric must see that
+    # the recommendations are degraded before acting on them.
+    _pget = payload.get if isinstance(payload, dict) else (lambda k, d=None: getattr(payload, k, d))
+    _dq_warnings = []
+    if _pget("inst_stale_data", False):
+        _dq_warnings.append("13F institutional data is STALE (refresh failed) — BUY signals may be based on outdated filings")
+    if _pget("data_valid", True) is False:
+        _dq_warnings.append("Market-health indicators failed to fetch today — crash-risk reading is unreliable")
+    if _dq_warnings:
+        _dq_text = " | ".join(_dq_warnings)
+        subject = f"[DATA WARNING] {subject}"
+        html = (
+            "<div style=\"background:#7a1f1f;color:#fff;padding:10px 14px;"
+            "border-radius:6px;font-weight:bold;margin-bottom:12px\">"
+            f"DATA QUALITY WARNING: {_dq_text}</div>" + html
+        )
+        plain = f"*** DATA QUALITY WARNING: {_dq_text} ***\n\n" + plain
+        sms = f"[DATA WARN] {sms}"
+
+    # Congressional-data provenance note (2026-07-07): QuiverQuant + S3 mirrors
+    # have been dead since 2026-06-25 with no fix ETA, so this is a *known*
+    # permanent degradation, not a transient failure — deliberately a quiet
+    # gray footer note (not the red DATA WARNING banner above, which would
+    # otherwise fire on every single alert forever and desensitize Eric to it).
+    _mh = _pget("market_health", {}) or {}
+    if isinstance(_mh, dict) and _mh.get("congressional_stale", False):
+        _age = _mh.get("congressional_data_age_days")
+        _prov_text = (
+            f"Congressional trade data stale ({_age}d old, source unavailable since 2026-06-25) "
+            "— crash score excludes it, renormalized to market+institutional (0.79/0.21)"
+        )
+        plain = plain + "\n\n" + _prov_text
+        html = html.replace(
+            "</body></html>",
+            "<div style='max-width:680px;margin:8px auto 0;padding:8px 14px;"
+            "color:#888;font-size:11px;font-family:-apple-system,BlinkMacSystemFont,"
+            "\"Segoe UI\",Roboto,sans-serif'>" + _prov_text + "</div></body></html>",
+        )
+
+    # Monthly TLH + asset-location checklist — rides along on this alert (which is
+    # already material) rather than triggering a send of its own. Fires once per
+    # calendar month; the checklist NEVER factors into the materiality gate above.
+    monthly_checklist_appended = _should_append_monthly_checklist(last_state)
+    if monthly_checklist_appended:
+        asset_location_actions = _load_json(OUTPUT_DIR / "asset_location_actions.json", {})
+        checklist_items = build_monthly_tax_checklist(payload, asset_location_actions)
+        if checklist_items:
+            checklist_lines = ["MONTHLY TAX CHECKLIST:"] + [f"  - {i}" for i in checklist_items]
+        else:
+            checklist_lines = ["Monthly tax checklist: nothing actionable."]
+        checklist_text = "\n".join(checklist_lines)
+        plain = plain + "\n\n" + checklist_text
+        checklist_html_block = (
+            "<div style='max-width:680px;margin:16px auto 0;padding:16px;"
+            "background:#fff;border-radius:8px;border:1px solid #eee;"
+            "font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;"
+            "font-size:13px;color:#333'>"
+            f"<pre style='white-space:pre-wrap;margin:0;font-family:inherit'>{checklist_text}</pre>"
+            "</div>"
+        )
+        html = html.replace("</body></html>", checklist_html_block + "</body></html>")
 
     # SMS uses different body (carrier strips HTML); send separately for clarity
     email_ok = _smtp_send([ALERT_TO_EMAIL], subject, html, plain)
@@ -1294,7 +2301,11 @@ def send_alert(payload, config: dict | None = None) -> dict:
 
     # Persist state so next invocation can compare
     if email_ok or not GMAIL_APP_PASSWORD:
-        _save_notifier_state(_snapshot_current_state(payload, buckets))
+        _save_notifier_state(_snapshot_current_state(payload, buckets, monthly_checklist_appended))
+
+    # Log to alert history for dashboard display
+    primary_trigger = delta_reasons[0] if delta_reasons else "alert"
+    _alert_history.log_alert(subject, primary_trigger)
 
     return {"sent": True, "suppressed_reason": None, "delta_reasons": delta_reasons}
 
@@ -1324,11 +2335,11 @@ if __name__ == "__main__":
         political_summary="",
         signals=[
             TickerSignal(ticker="PLTR", account="sofi_invest", account_label="SoFi Invest",
-                         signal="BUY", confidence_pct=68, current_price=24.50,
+                         signal="BUY", confidence_pct=None, current_price=24.50,
                          stop_loss=23.10, take_profit=27.20, rationale="oversold (RSI 38)",
                          top_features=[], dollar_amount=2700, shares=110, position_pct=20.0),
             TickerSignal(ticker="TDOC", account="sofi_invest", account_label="SoFi Invest",
-                         signal="SELL", confidence_pct=32, current_price=8.10,
+                         signal="SELL", confidence_pct=None, current_price=8.10,
                          stop_loss=7.70, take_profit=8.90, rationale="weak momentum",
                          top_features=[], dollar_amount=0, shares=12, position_pct=0),
         ],

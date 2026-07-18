@@ -102,6 +102,22 @@ def _period_to_visibility(period_str: str) -> Optional[date]:
         return None
 
 
+def _filing_visibility(filing: dict) -> Optional[date]:
+    """Public visibility date for a filing: the true SEC filingDate when present
+    (PIT-correct — no look-ahead), falling back to reportDate+45d only when the
+    real filingDate is missing/unparseable. See 2026-07-08 PIT audit
+    (output/exp_cluster_buy_findings.md) — the true filingDate was already being
+    fetched via get_latest_13f_filings() but discarded in favor of the +45d
+    assumption, which is wrong for the ~17% of filings that post later than 45
+    days after period-end (max observed lag 416 days).
+    """
+    filing_date_str = filing.get("date", "")
+    try:
+        return datetime.strptime(filing_date_str, "%Y-%m-%d").date()
+    except Exception:
+        return _period_to_visibility(filing.get("period", ""))
+
+
 # ── Cache management ───────────────────────────────────────────────────────
 
 def _load_raw_cache(cache_path: Path) -> dict:
@@ -175,7 +191,7 @@ def _build_events_for_institution(
     events: list[dict] = []
     # Compute visibility dates for all filings so we can bound each signal window
     vis_dates: list[Optional[date]] = [
-        _period_to_visibility(f.get("period", "")) for f in filings
+        _filing_visibility(f) for f in filings
     ]
 
     for i, curr_f in enumerate(filings[:-1]):
